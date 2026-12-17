@@ -1,0 +1,8 @@
+{
+  "name": "Study Arc",
+  "description": "A gamified AI-powered CBSE Class 12 study dashboard for PCM, Computer Science, English and Physical Education.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
