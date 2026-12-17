@@ -25,17 +25,19 @@ export const MILESTONE_LABELS: Record<MissionKey, string> = {
 };
 
 export interface RankTier {
+  level: number;
   title: string;
+  subtitle: string;
   minXp: number;
   nextXp: number | null;
 }
 
-const RANK_TIERS: RankTier[] = [
-  { title: "Initiate", minXp: 0, nextXp: 250 },
-  { title: "Scholar", minXp: 250, nextXp: 700 },
-  { title: "Contender", minXp: 700, nextXp: 1400 },
-  { title: "Olympian", minXp: 1400, nextXp: 2400 },
-  { title: "Board Topper", minXp: 2400, nextXp: null },
+export const RANK_TIERS: RankTier[] = [
+  { level: 1, title: "Initiate", subtitle: "Command Cadet", minXp: 0, nextXp: 250 },
+  { level: 2, title: "Scholar", subtitle: "Arc Specialist", minXp: 250, nextXp: 700 },
+  { level: 3, title: "Contender", subtitle: "Vanguard Tactician", minXp: 700, nextXp: 1400 },
+  { level: 4, title: "Olympian", subtitle: "Apex Strategist", minXp: 1400, nextXp: 2400 },
+  { level: 5, title: "Board Topper", subtitle: "Grand Sovereign", minXp: 2400, nextXp: null },
 ];
 
 export function getRankForXp(xp: number): RankTier {
@@ -45,6 +47,77 @@ export function getRankForXp(xp: number): RankTier {
     }
   }
   return RANK_TIERS[0];
+}
+
+export interface AchievementBadge {
+  id: string;
+  title: string;
+  criteria: string;
+  unlocked: boolean;
+  progressLabel: string;
+}
+
+export function getAchievements(params: {
+  xp: number;
+  streakDays: number;
+  totalFocusMinutes: number;
+  masteredChapters: number;
+  readinessPercent: number;
+}): AchievementBadge[] {
+  return [
+    {
+      id: "first-spark",
+      title: "First Arc Ignited",
+      criteria: "Earn your first XP in local DB",
+      unlocked: params.xp > 0,
+      progressLabel: params.xp > 0 ? "Unlocked" : `${params.xp}/1 XP`,
+    },
+    {
+      id: "deep-focus",
+      title: "Chrono Discipline",
+      criteria: "Log 60+ total focus minutes",
+      unlocked: params.totalFocusMinutes >= 60,
+      progressLabel:
+        params.totalFocusMinutes >= 60
+          ? "Unlocked"
+          : `${params.totalFocusMinutes}/60m`,
+    },
+    {
+      id: "streak-holder",
+      title: "Momentum Chain",
+      criteria: "Reach a 3-day study streak",
+      unlocked: params.streakDays >= 3,
+      progressLabel:
+        params.streakDays >= 3 ? "Unlocked" : `${params.streakDays}/3 days`,
+    },
+    {
+      id: "chapter-master",
+      title: "Domain Mastery",
+      criteria: "Master 1 syllabus chapter (100%)",
+      unlocked: params.masteredChapters >= 1,
+      progressLabel:
+        params.masteredChapters >= 1
+          ? "Unlocked"
+          : `${params.masteredChapters}/1 ch`,
+    },
+    {
+      id: "scholar-tier",
+      title: "Scholar Ascension",
+      criteria: "Reach 250 XP (Scholar Tier)",
+      unlocked: params.xp >= 250,
+      progressLabel: params.xp >= 250 ? "Unlocked" : `${params.xp}/250 XP`,
+    },
+    {
+      id: "vanguard-arc",
+      title: "Halfway Vanguard",
+      criteria: "Reach 50% overall board arc",
+      unlocked: params.readinessPercent >= 50,
+      progressLabel:
+        params.readinessPercent >= 50
+          ? "Unlocked"
+          : `${params.readinessPercent}/50%`,
+    },
+  ];
 }
 
 export function getDefaultBoardExamDate(): string {
@@ -70,7 +143,7 @@ export function getDefaultPreferences(): UserPreferences {
   return {
     dailyGoalMinutes: 120,
     boardExamDate: getDefaultBoardExamDate(),
-    darkMode: false,
+    darkMode: true,
   };
 }
 

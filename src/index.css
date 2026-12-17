@@ -24,3 +24,89 @@
 .tabular-nums {
   font-variant-numeric: tabular-nums;
 }
+
+/* Subtle futuristic atmospheric backdrop */
+.hud-canvas-backdrop {
+  background-image:
+    radial-gradient(64rem 32rem at 18% -8%, rgba(56, 189, 248, 0.08), transparent 65%),
+    radial-gradient(48rem 28rem at 88% 0%, rgba(139, 92, 246, 0.08), transparent 65%);
+}
+
+.dark .hud-canvas-backdrop {
+  background-image:
+    radial-gradient(68rem 34rem at 16% -6%, rgba(56, 189, 248, 0.13), transparent 62%),
+    radial-gradient(52rem 30rem at 88% 4%, rgba(139, 92, 246, 0.13), transparent 64%),
+    radial-gradient(40rem 24rem at 52% 100%, rgba(234, 179, 8, 0.04), transparent 70%);
+}
+
+/* Subtle command-grid pattern for hero headers */
+.hud-grid-overlay {
+  background-image:
+    linear-gradient(to right, rgba(148, 163, 184, 0.07) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(148, 163, 184, 0.07) 1px, transparent 1px);
+  background-size: 32px 32px;
+}
+
+.dark .hud-grid-overlay {
+  background-image:
+    linear-gradient(to right, rgba(56, 189, 248, 0.055) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(139, 92, 246, 0.05) 1px, transparent 1px);
+  background-size: 32px 32px;
+}
+
+/* Compositor-only smooth transitions */
+@keyframes panelEnter {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes modalEnter {
+  from {
+    opacity: 0;
+    transform: translateY(8px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes toastEnter {
+  from {
+    opacity: 0;
+    transform: translateY(-8px) scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.animate-panel-enter {
+  animation: panelEnter 200ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.animate-modal-enter {
+  animation: modalEnter 180ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.animate-toast-enter {
+  animation: toastEnter 200ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
