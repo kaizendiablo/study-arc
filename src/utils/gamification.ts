@@ -142,6 +142,7 @@ export function getTodayIso(): string {
 export function getDefaultPreferences(): UserPreferences {
   return {
     dailyGoalMinutes: 120,
+    streakMinMinutes: 25,
     boardExamDate: getDefaultBoardExamDate(),
     darkMode: true,
   };
@@ -159,6 +160,10 @@ export function loadPreferences(): UserPreferences {
           typeof parsed.dailyGoalMinutes === "number" && parsed.dailyGoalMinutes > 0
             ? parsed.dailyGoalMinutes
             : defaults.dailyGoalMinutes,
+        streakMinMinutes:
+          typeof parsed.streakMinMinutes === "number" && parsed.streakMinMinutes > 0
+            ? parsed.streakMinMinutes
+            : defaults.streakMinMinutes,
         boardExamDate:
           typeof parsed.boardExamDate === "string" && parsed.boardExamDate
             ? parsed.boardExamDate
@@ -176,6 +181,7 @@ export function loadPreferences(): UserPreferences {
           typeof legacy.dailyGoalMinutes === "number" && legacy.dailyGoalMinutes > 0
             ? legacy.dailyGoalMinutes
             : defaults.dailyGoalMinutes,
+        streakMinMinutes: defaults.streakMinMinutes,
         boardExamDate:
           typeof legacy.boardExamDate === "string" && legacy.boardExamDate
             ? legacy.boardExamDate

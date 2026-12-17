@@ -3,8 +3,10 @@ import { useLiveQuery } from "dexie-react-hooks";
 import {
   Award,
   BookOpen,
+  CalendarClock,
   Clock,
   LayoutDashboard,
+  ListChecks,
   Menu,
   Moon,
   Play,
@@ -15,7 +17,9 @@ import { ACADEMIC_YEAR, SUBJECTS } from "./data/curriculum";
 import type {
   ActiveTab,
   ChapterRecord,
+  FocusMode,
   ProgressRecord,
+  StudyTaskRecord,
   SubjectId,
   UserPreferences,
 } from "./types";
@@ -30,20 +34,27 @@ import {
   getSubjectProgressStats,
   loadPreferences,
   savePreferences,
-  updateStreakFromProgress,
 } from "./utils/gamification";
+import { calculateStudyStreak } from "./utils/streakEngine";
 import { getSubjectVisualTheme } from "./utils/subjectTheme";
+import { getPlayerLevelInfo } from "./utils/xpEngine";
 import { OverviewView } from "./components/OverviewView";
+import { PlannerView } from "./components/PlannerView";
 import { SyllabusView } from "./components/SyllabusView";
-import { FocusTimerView } from "./components/FocusTimerView";
+import { RevisionsView } from "./components/RevisionsView";
+import {
+  FocusTimerView,
+  type FocusLaunchPlan,
+} from "./components/FocusTimerView";
 import { RankEmblem } from "./components/RankEmblem";
 
 const EMPTY_PROGRESS: ProgressRecord = {
   id: "main",
   xp: 0,
   streakDays: 0,
+  longestStreakDays: 0,
   lastStudyDate: null,
-  schemaVersion: 3,
+  schemaVersion: 4,
   activities: [],
   updatedAt: "",
 };
@@ -57,16 +68,20 @@ export function App() {
   const [activeTab, setActiveTab] = useState<ActiveTab>("overview");
   const [syllabusSubject, setSyllabusSubject] = useState<SubjectId | "all">("all");
   const [targetChapter, setTargetChapter] = useState<ChapterRecord | null>(null);
+  const [focusLaunchPlan, setFocusLaunchPlan] = useState<FocusLaunchPlan | null>(
+    null
+  );
   const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
   const [rewardToast, setRewardToast] = useState<{
     id: number;
     title: string;
     detail: string;
-    isRankUp: boolean;
+    isLevelOrRankUp: boolean;
   } | null>(null);
 
   const baselineLoadedRef = useRef(false);
   const prevXpRef = useRef<number>(0);
+  const prevLevelRef = useRef<number>(1);
   const prevRankLevelRef = useRef<number>(1);
 
   useEffect(() => {
@@ -116,39 +131,69 @@ export function App() {
       [],
       []
     ) ?? [];
+  const tasks =
+    useLiveQuery(() => db.studyTasks.toArray(), [], []) ?? [];
+  const revisions =
+    useLiveQuery(() => db.revisionItems.toArray(), [], []) ?? [];
+  const xpTransactions =
+    useLiveQuery(
+      () => db.xpTransactions.orderBy("createdAt").reverse().toArray(),
+      [],
+      []
+    ) ?? [];
+  const practiceLogs =
+    useLiveQuery(
+      () => db.practiceLogs.orderBy("recordedAt").reverse().toArray(),
+      [],
+      []
+    ) ?? [];
   const progress =
     useLiveQuery(() => db.progress.get("main"), [], EMPTY_PROGRESS) ??
     EMPTY_PROGRESS;
 
-  // Detect live XP gains and rank-up transitions after initial DB hydration
+  // Detect live XP gains, player level-ups, and rank-up transitions after initial hydration
   useEffect(() => {
     if (!dbReady || !progress.updatedAt) return;
     const currentRank = getRankForXp(progress.xp);
+    const currentLevelInfo = getPlayerLevelInfo(progress.xp);
 
     if (!baselineLoadedRef.current) {
       baselineLoadedRef.current = true;
       prevXpRef.current = progress.xp;
+      prevLevelRef.current = currentLevelInfo.level;
       prevRankLevelRef.current = currentRank.level;
       return;
     }
 
     const xpDelta = progress.xp - prevXpRef.current;
-    const leveledUp = currentRank.level > prevRankLevelRef.current;
+    const rankUp = currentRank.level > prevRankLevelRef.current;
+    const levelUp = currentLevelInfo.level > prevLevelRef.current;
 
-    if (xpDelta > 0 || leveledUp) {
+    if (xpDelta > 0 || rankUp || levelUp) {
       setRewardToast({
         id: Date.now(),
-        title: leveledUp
+        title: rankUp
           ? `Rank Promoted · ${currentRank.title}`
-          : `+${xpDelta} XP Earned`,
-        detail: leveledUp
-          ? `Tier ${currentRank.level} unlocked at ${progress.xp} XP`
-          : `Total progress: ${progress.xp} XP`,
-        isRankUp: leveledUp,
+          : levelUp
+            ? `Level Up · Level ${currentLevelInfo.level}`
+            : `+${xpDelta} XP Earned`,
+        detail:
+          rankUp || levelUp
+            ? `Level ${currentLevelInfo.level} · ${progress.xp} total XP`
+            : `Level ${currentLevelInfo.level} · ${progress.xp} XP`,
+        isLevelOrRankUp: rankUp || levelUp,
+      });
+    } else if (xpDelta < 0) {
+      setRewardToast({
+        id: Date.now(),
+        title: `${xpDelta} XP Reversed`,
+        detail: `Level ${currentLevelInfo.level} · ${progress.xp} XP`,
+        isLevelOrRankUp: false,
       });
     }
 
     prevXpRef.current = progress.xp;
+    prevLevelRef.current = currentLevelInfo.level;
     prevRankLevelRef.current = currentRank.level;
   }, [dbReady, progress.xp, progress.updatedAt]);
 
@@ -164,15 +209,15 @@ export function App() {
       chapterId: string;
       chapterTitle: string;
       minutes: number;
+      plannedMinutes: number;
+      mode: Exclude<FocusMode, "short_break" | "long_break">;
       notes: string;
+      sessionKey: string;
     }) => {
-      await logStudySession(payload);
+      await logStudySession(payload, preferences);
     },
-    []
+    [preferences]
   );
-
-  // Kept for backwards compatibility if progress activity needs direct recording
-  void updateStreakFromProgress;
 
   const handleSelectSubject = (subjId: SubjectId) => {
     setSyllabusSubject(subjId);
@@ -181,13 +226,41 @@ export function App() {
   };
 
   const handleStartFocusOnChapter = (chapter: ChapterRecord) => {
+    setFocusLaunchPlan(null);
     setTargetChapter(chapter);
     setActiveTab("focus");
     setMobileDrawerOpen(false);
   };
 
+  const handleStartFocusFromTask = (task: StudyTaskRecord) => {
+    const linked =
+      chapters.find((c) => c.id === task.chapterId) ??
+      chapters.find((c) => c.subjectId === task.subjectId) ??
+      null;
+    const mins = Math.max(5, Math.min(180, task.plannedMinutes));
+    const mode: Exclude<FocusMode, "short_break" | "long_break"> =
+      mins === 25 ? "pomodoro" : mins === 50 ? "deep" : "custom";
+
+    setTargetChapter(linked);
+    setFocusLaunchPlan({
+      key: Date.now(),
+      chapter: linked,
+      minutes: mins,
+      mode,
+      taskTitle: task.title,
+    });
+    setActiveTab("focus");
+    setMobileDrawerOpen(false);
+  };
+
   const rank = getRankForXp(progress.xp);
+  const levelInfo = getPlayerLevelInfo(progress.xp);
   const readiness = getOverallReadinessFromChapters(subjects, chapters);
+  const streakResult = calculateStudyStreak({
+    sessions,
+    minDailyMinutes: preferences.streakMinMinutes ?? 25,
+    previousLongestStreak: progress.longestStreakDays ?? progress.streakDays,
+  });
 
   const navItems: Array<{
     id: ActiveTab;
@@ -195,7 +268,9 @@ export function App() {
     icon: React.ComponentType<{ className?: string }>;
   }> = [
     { id: "overview", label: "Overview", icon: LayoutDashboard },
+    { id: "planner", label: "Planner", icon: ListChecks },
     { id: "syllabus", label: "Syllabus", icon: BookOpen },
+    { id: "revisions", label: "Revisions", icon: CalendarClock },
     { id: "focus", label: "Focus Timer", icon: Clock },
   ];
 
@@ -320,7 +395,7 @@ export function App() {
           <RankEmblem level={rank.level} size={36} />
           <div className="min-w-0">
             <div className="text-xs font-semibold text-slate-900 dark:text-slate-100 truncate">
-              {rank.title}
+              Lv.{levelInfo.level} · {rank.title}
             </div>
             <div className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
               {progress.xp} XP · {readiness}% Arc
@@ -397,10 +472,14 @@ export function App() {
 
           <div className="flex items-center gap-3 shrink-0">
             <span className="hidden sm:inline font-mono tabular-nums text-xs text-slate-600 dark:text-slate-300 whitespace-nowrap">
+              <span className="text-sky-700 dark:text-sky-400 font-semibold">
+                Lv.{levelInfo.level}
+              </span>{" "}
+              ·{" "}
               <span className="text-amber-600 dark:text-amber-400 font-semibold">
                 {progress.xp} XP
               </span>{" "}
-              · {progress.streakDays}d streak
+              · {streakResult.currentStreak}d streak
             </span>
             <button
               type="button"
@@ -473,17 +552,35 @@ export function App() {
                   subjects={subjects}
                   chapters={chapters}
                   sessions={sessions}
+                  tasks={tasks}
+                  revisions={revisions}
+                  xpTransactions={xpTransactions}
+                  practiceLogs={practiceLogs}
                   progress={progress}
                   preferences={preferences}
                   onSelectSubject={handleSelectSubject}
+                  onNavigateTab={setActiveTab}
                   onStartFocusOnChapter={handleStartFocusOnChapter}
+                  onStartFocusFromTask={handleStartFocusFromTask}
                   onUpdateExamDate={(boardExamDate) =>
                     setPreferences((prev) => ({ ...prev, boardExamDate }))
                   }
                   onUpdateDailyGoal={(dailyGoalMinutes) =>
                     setPreferences((prev) => ({ ...prev, dailyGoalMinutes }))
                   }
+                  onUpdateStreakMinMinutes={(streakMinMinutes) =>
+                    setPreferences((prev) => ({ ...prev, streakMinMinutes }))
+                  }
                   onPreferencesRestored={(restored) => setPreferences(restored)}
+                />
+              ) : null}
+
+              {activeTab === "planner" ? (
+                <PlannerView
+                  subjects={subjects}
+                  chapters={chapters}
+                  tasks={tasks}
+                  onStartFocusFromTask={handleStartFocusFromTask}
                 />
               ) : null}
 
@@ -492,9 +589,20 @@ export function App() {
                   subjects={subjects}
                   chapters={chapters}
                   missions={missions}
+                  sessions={sessions}
+                  revisions={revisions}
+                  practiceLogs={practiceLogs}
                   selectedSubject={syllabusSubject}
                   onSelectSubject={setSyllabusSubject}
                   onStartFocusOnChapter={handleStartFocusOnChapter}
+                />
+              ) : null}
+
+              {activeTab === "revisions" ? (
+                <RevisionsView
+                  subjects={subjects}
+                  chapters={chapters}
+                  revisions={revisions}
                 />
               ) : null}
 
@@ -503,6 +611,7 @@ export function App() {
                   subjects={subjects}
                   chapters={chapters}
                   initialChapter={targetChapter}
+                  launchPlan={focusLaunchPlan}
                   sessions={sessions}
                   onLogSession={handleLogSession}
                 />
@@ -512,12 +621,16 @@ export function App() {
         </main>
       </div>
 
-      {/* Subtle XP Gain / Rank-Up HUD Toast */}
+      {/* Subtle XP Gain / Level-Up / Rank-Up HUD Toast */}
       {rewardToast ? (
         <div
           role="status"
           aria-live="polite"
-          className="fixed bottom-5 right-5 z-50 animate-toast-enter max-w-xs rounded-xl border bg-white/95 dark:bg-[#0D1426]/95 backdrop-blur-md shadow-xl p-3.5 flex items-center gap-3 border-amber-400/55 dark:border-amber-400/45"
+          className={`fixed bottom-5 right-5 z-50 animate-toast-enter max-w-xs rounded-xl border bg-white/95 dark:bg-[#0D1426]/95 backdrop-blur-md shadow-xl p-3.5 flex items-center gap-3 ${
+            rewardToast.isLevelOrRankUp
+              ? "border-sky-400/70 dark:border-sky-400/60"
+              : "border-amber-400/55 dark:border-amber-400/45"
+          }`}
         >
           <div className="w-8 h-8 rounded-lg bg-amber-500/15 border border-amber-400/40 flex items-center justify-center text-amber-600 dark:text-amber-400 shrink-0">
             <Award className="w-4 h-4" />

@@ -64,16 +64,102 @@ export interface MissionRecord {
 
 export type ChapterReferenceStatus = "linked" | "unavailable";
 
+export type FocusMode = "pomodoro" | "deep" | "custom" | "short_break" | "long_break";
+
 export interface StudySessionLog {
   id: string;
   subjectId: SubjectId;
   chapterId: string;
   chapterTitle: string;
   chapterReferenceStatus?: ChapterReferenceStatus;
+  mode?: Exclude<FocusMode, "short_break" | "long_break">;
+  plannedMinutes?: number;
   minutes: number;
   xpEarned: number;
   notes: string;
   completedAt: string;
+}
+
+export type TaskPriority = "Low" | "Medium" | "High";
+export type TaskStatus = "pending" | "completed";
+
+export interface StudyTaskRecord {
+  id: string;
+  title: string;
+  subjectId: SubjectId;
+  chapterId: string;
+  chapterTitle: string;
+  chapterReferenceStatus?: ChapterReferenceStatus;
+  plannedDate: string; // YYYY-MM-DD (local date)
+  plannedMinutes: number;
+  priority: TaskPriority;
+  status: TaskStatus;
+  notes: string;
+  completedAt: string | null;
+  xpAwardedAmount?: number;
+  xpGrantTransactionId?: string | null;
+  xpToggleCount?: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface RevisionHistoryEntry {
+  cycle: number;
+  intervalDays: number;
+  scheduledFor: string; // YYYY-MM-DD
+  completedDate: string; // YYYY-MM-DD
+  completedAt: string; // ISO timestamp
+  notes?: string;
+}
+
+export interface RevisionItemRecord {
+  id: string;
+  subjectId: SubjectId;
+  chapterId: string;
+  chapterTitle: string;
+  chapterReferenceStatus?: ChapterReferenceStatus;
+  cycleIndex: number; // 0..4 corresponding to [1, 3, 7, 14, 30]
+  intervalDays: number;
+  nextDueDate: string; // YYYY-MM-DD
+  lastCompletedDate: string | null; // YYYY-MM-DD
+  status: "scheduled" | "completed_cycle";
+  history: RevisionHistoryEntry[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type XpSourceType =
+  | "focus_session"
+  | "chapter_mission"
+  | "study_task"
+  | "study_task_reversal"
+  | "daily_goal"
+  | "weekly_goal"
+  | "revision"
+  | "legacy_baseline";
+
+export interface XpTransactionRecord {
+  id: string;
+  sourceKey: string;
+  sourceType: XpSourceType;
+  taskId?: string;
+  relatedTransactionId?: string | null;
+  amount: number;
+  label: string;
+  detail: string;
+  createdAt: string;
+}
+
+export interface PracticeLogRecord {
+  id: string;
+  subjectId: SubjectId;
+  chapterId: string;
+  chapterTitle: string;
+  correctCount: number;
+  totalCount: number;
+  accuracyPercent: number;
+  notes: string;
+  recordedAt: string;
 }
 
 export interface ActivityItem {
@@ -88,6 +174,7 @@ export interface ProgressRecord {
   id: "main";
   xp: number;
   streakDays: number;
+  longestStreakDays?: number;
   lastStudyDate: string | null;
   schemaVersion: number;
   activities: ActivityItem[];
@@ -96,6 +183,7 @@ export interface ProgressRecord {
 
 export interface UserPreferences {
   dailyGoalMinutes: number;
+  streakMinMinutes?: number;
   boardExamDate: string;
   darkMode: boolean;
 }
@@ -108,7 +196,13 @@ export interface QuizQuestion {
   questionType: string;
 }
 
-export type ActiveTab = "overview" | "syllabus" | "focus" | "ai-lab";
+export type ActiveTab =
+  | "overview"
+  | "planner"
+  | "syllabus"
+  | "revisions"
+  | "focus"
+  | "ai-lab";
 
 export interface StudyArcBackup {
   schema: "study-arc-backup";
@@ -122,5 +216,9 @@ export interface StudyArcBackup {
     missions: MissionRecord[];
     studySessions: StudySessionLog[];
     progress: ProgressRecord;
+    studyTasks?: StudyTaskRecord[];
+    revisionItems?: RevisionItemRecord[];
+    xpTransactions?: XpTransactionRecord[];
+    practiceLogs?: PracticeLogRecord[];
   };
 }

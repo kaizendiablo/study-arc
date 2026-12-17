@@ -5,29 +5,44 @@ import {
   Award,
   BookOpen,
   Calendar,
+  CalendarClock,
+  Check,
   CheckCircle2,
   Compass,
   Database,
   Download,
   Flame,
+  ListChecks,
   Lock,
   Play,
   RotateCcw,
   ShieldCheck,
-  Target,
   Trophy,
   Upload,
   X,
 } from "lucide-react";
 import { ACADEMIC_YEAR, getSubjectById } from "../data/curriculum";
 import type {
+  ActiveTab,
   ChapterRecord,
+  PracticeLogRecord,
   ProgressRecord,
+  RevisionItemRecord,
   StudySessionLog,
+  StudyTaskRecord,
   SubjectId,
   SubjectRecord,
   UserPreferences,
+  XpTransactionRecord,
 } from "../types";
+import {
+  completeRevisionItem,
+  exportBackupData,
+  importBackupData,
+  resetDatabaseToCleanPlaceholders,
+  toggleStudyTaskComplete,
+  validateBackupPayload,
+} from "../db/studyArcDb";
 import {
   getAchievements,
   getDaysUntilBoardExam,
@@ -37,26 +52,38 @@ import {
   getTodayIso,
   toLocalIsoDate,
 } from "../utils/gamification";
+import { classifyRevisionSchedule } from "../utils/revisionEngine";
+import {
+  calculateStudyStreak,
+  getWeeklyFocusMinutes,
+} from "../utils/streakEngine";
 import { getSubjectVisualTheme } from "../utils/subjectTheme";
 import {
-  exportBackupData,
-  importBackupData,
-  resetDatabaseToCleanPlaceholders,
-  validateBackupPayload,
-} from "../db/studyArcDb";
+  REWARD_RULES,
+  calculateTaskCompletionXp,
+  getPlayerLevelInfo,
+} from "../utils/xpEngine";
 import { ArcGauge } from "./ArcGauge";
 import { RankEmblem } from "./RankEmblem";
+import { WeakChaptersPanel } from "./WeakChaptersPanel";
 
 interface OverviewViewProps {
   subjects: SubjectRecord[];
   chapters: ChapterRecord[];
   sessions: StudySessionLog[];
+  tasks: StudyTaskRecord[];
+  revisions: RevisionItemRecord[];
+  xpTransactions: XpTransactionRecord[];
+  practiceLogs: PracticeLogRecord[];
   progress: ProgressRecord;
   preferences: UserPreferences;
   onSelectSubject: (subjectId: SubjectId) => void;
+  onNavigateTab: (tab: ActiveTab) => void;
   onStartFocusOnChapter: (chapter: ChapterRecord) => void;
+  onStartFocusFromTask: (task: StudyTaskRecord) => void;
   onUpdateExamDate: (date: string) => void;
   onUpdateDailyGoal: (minutes: number) => void;
+  onUpdateStreakMinMinutes: (minutes: number) => void;
   onPreferencesRestored: (prefs: UserPreferences) => void;
 }
 
@@ -71,12 +98,19 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
   subjects,
   chapters,
   sessions,
+  tasks,
+  revisions,
+  xpTransactions,
+  practiceLogs,
   progress,
   preferences,
   onSelectSubject,
+  onNavigateTab,
   onStartFocusOnChapter,
+  onStartFocusFromTask,
   onUpdateExamDate,
   onUpdateDailyGoal,
+  onUpdateStreakMinMinutes,
   onPreferencesRestored,
 }) => {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -85,6 +119,26 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
     message: string;
   } | null>(null);
   const [confirmReset, setConfirmReset] = useState(false);
+  const [togglingTaskIds, setTogglingTaskIds] = useState<Set<string>>(
+    () => new Set()
+  );
+  const togglingTasksRef = useRef<Set<string>>(new Set());
+
+  const handleToggleTodayTask = async (taskId: string) => {
+    if (togglingTasksRef.current.has(taskId)) return;
+    togglingTasksRef.current.add(taskId);
+    setTogglingTaskIds((prev) => new Set(prev).add(taskId));
+    try {
+      await toggleStudyTaskComplete(taskId);
+    } finally {
+      togglingTasksRef.current.delete(taskId);
+      setTogglingTaskIds((prev) => {
+        const next = new Set(prev);
+        next.delete(taskId);
+        return next;
+      });
+    }
+  };
 
   useEffect(() => {
     if (!confirmReset) return;
@@ -95,20 +149,32 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
     return () => window.removeEventListener("keydown", onKey);
   }, [confirmReset]);
 
+  const todayIso = getTodayIso();
   const readiness = getOverallReadinessFromChapters(subjects, chapters);
   const rank = getRankForXp(progress.xp);
   const nextRank = rank.nextXp !== null ? getRankForXp(rank.nextXp) : null;
+  const levelInfo = getPlayerLevelInfo(progress.xp);
   const daysLeft = getDaysUntilBoardExam(preferences.boardExamDate);
 
-  const todayIso = getTodayIso();
-  const todayMinutes = useMemo(
+  const streakMinMinutes = preferences.streakMinMinutes ?? 25;
+
+  const streakResult = useMemo(
     () =>
-      sessions
-        .filter((s) => toLocalIsoDate(s.completedAt) === todayIso)
-        .reduce((sum, s) => sum + s.minutes, 0),
+      calculateStudyStreak({
+        sessions,
+        minDailyMinutes: streakMinMinutes,
+        todayIso,
+        previousLongestStreak: progress.longestStreakDays ?? progress.streakDays,
+      }),
+    [sessions, streakMinMinutes, todayIso, progress.longestStreakDays, progress.streakDays]
+  );
+
+  const weeklyFocus = useMemo(
+    () => getWeeklyFocusMinutes(sessions, todayIso),
     [sessions, todayIso]
   );
 
+  const todayMinutes = streakResult.todayMinutes;
   const totalFocusMinutes = useMemo(
     () => sessions.reduce((sum, s) => sum + s.minutes, 0),
     [sessions]
@@ -118,46 +184,79 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
     100,
     Math.round((todayMinutes / Math.max(1, preferences.dailyGoalMinutes)) * 100)
   );
+  const weeklyGoalTarget =
+    preferences.dailyGoalMinutes * REWARD_RULES.weeklyGoalDaysMultiplier;
+  const weeklyGoalPct = Math.min(
+    100,
+    Math.round((weeklyFocus.totalMinutes / Math.max(1, weeklyGoalTarget)) * 100)
+  );
 
-  // Build real 7-day focus minutes series from IndexedDB sessions
-  const weeklyActivity = useMemo(() => {
-    const dayTotals = new Map<string, number>();
-    for (const s of sessions) {
-      const iso = toLocalIsoDate(s.completedAt);
-      if (iso) {
-        dayTotals.set(iso, (dayTotals.get(iso) ?? 0) + s.minutes);
-      }
-    }
+  const dailyGoalClaimed = useMemo(
+    () =>
+      xpTransactions.some(
+        (tx) => tx.sourceKey === `daily_goal:${todayIso}`
+      ),
+    [xpTransactions, todayIso]
+  );
 
-    const days: Array<{
-      iso: string;
-      shortLabel: string;
-      minutes: number;
-      isToday: boolean;
-    }> = [];
-    const now = new Date();
-    for (let offset = 6; offset >= 0; offset--) {
-      const d = new Date(now.getFullYear(), now.getMonth(), now.getDate() - offset);
-      const iso = toLocalIsoDate(d);
-      const shortLabel = d.toLocaleDateString(undefined, { weekday: "narrow" });
-      days.push({
-        iso,
-        shortLabel,
-        minutes: dayTotals.get(iso) ?? 0,
-        isToday: iso === todayIso,
-      });
-    }
-    return days;
-  }, [sessions, todayIso]);
+  const weeklyGoalClaimed = useMemo(
+    () =>
+      xpTransactions.some(
+        (tx) => tx.sourceKey === `weekly_goal:${weeklyFocus.weekStartIso}`
+      ),
+    [xpTransactions, weeklyFocus.weekStartIso]
+  );
 
   const maxWeeklyMinutes = Math.max(
     preferences.dailyGoalMinutes,
-    ...weeklyActivity.map((d) => d.minutes),
+    ...weeklyFocus.dailyBreakdown.map((d) => d.minutes),
     30
   );
 
-  const streakActiveToday =
-    progress.lastStudyDate === todayIso || todayMinutes > 0;
+  // Today's planned tasks + overdue count
+  const todayTasks = useMemo(
+    () =>
+      tasks
+        .filter((t) => t.plannedDate === todayIso)
+        .sort((a, b) => {
+          if (a.status !== b.status) return a.status === "pending" ? -1 : 1;
+          return b.createdAt.localeCompare(a.createdAt);
+        }),
+    [tasks, todayIso]
+  );
+
+  const overdueTasks = useMemo(
+    () =>
+      tasks.filter((t) => t.status === "pending" && t.plannedDate < todayIso),
+    [tasks, todayIso]
+  );
+
+  // Revisions summary
+  const revisionSchedule = useMemo(
+    () => classifyRevisionSchedule(revisions, todayIso),
+    [revisions, todayIso]
+  );
+
+  const priorityRevisions = useMemo(
+    () => [
+      ...revisionSchedule.overdue.map((o) => ({
+        item: o.item,
+        tag: `Overdue ${o.daysOverdue}d`,
+        urgent: true,
+      })),
+      ...revisionSchedule.dueToday.map((item) => ({
+        item,
+        tag: "Due Today",
+        urgent: true,
+      })),
+      ...revisionSchedule.upcoming.map((item) => ({
+        item,
+        tag: `Due ${item.nextDueDate}`,
+        urgent: false,
+      })),
+    ].slice(0, 5),
+    [revisionSchedule]
+  );
 
   // Subject stats + weak-subject diagnostic computed strictly from real chapters
   const subjectOverview = useMemo(
@@ -199,14 +298,15 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
     () =>
       getAchievements({
         xp: progress.xp,
-        streakDays: progress.streakDays,
+        streakDays: Math.max(streakResult.currentStreak, streakResult.longestStreak),
         totalFocusMinutes,
         masteredChapters: totalMasteredChapters,
         readinessPercent: readiness,
       }),
     [
       progress.xp,
-      progress.streakDays,
+      streakResult.currentStreak,
+      streakResult.longestStreak,
       totalFocusMinutes,
       totalMasteredChapters,
       readiness,
@@ -214,35 +314,25 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
   );
 
   const unlockedCount = achievements.filter((a) => a.unlocked).length;
-
-  // Priority study queue from non-mastered chapters in IndexedDB
-  const revisionQueue = useMemo(
-    () =>
-      [...chapters]
-        .filter((ch) => ch.status !== "Mastered" && ch.progressPercent < 100)
-        .sort((a, b) => {
-          if (a.progressPercent !== b.progressPercent) {
-            return a.progressPercent - b.progressPercent;
-          }
-          return b.marksWeight - a.marksWeight;
-        })
-        .slice(0, 5),
-    [chapters]
-  );
-
-  const xpToNext =
-    rank.nextXp === null ? 0 : Math.max(0, rank.nextXp - progress.xp);
-  const rankProgressPct =
-    rank.nextXp === null
-      ? 100
-      : Math.min(
-          100,
-          Math.round(
-            ((progress.xp - rank.minXp) / (rank.nextXp - rank.minXp)) * 100
-          )
-        );
-
   const placeholderCount = chapters.filter((c) => c.isPlaceholder).length;
+
+  const recentLedger = useMemo(() => {
+    if (xpTransactions.length > 0) {
+      return [...xpTransactions]
+        .sort((a, b) => {
+          const cmp = b.createdAt.localeCompare(a.createdAt);
+          return cmp !== 0 ? cmp : b.id.localeCompare(a.id);
+        })
+        .slice(0, 8)
+        .map((tx) => ({
+          id: tx.id,
+          label: tx.label,
+          detail: `${tx.detail} · ${tx.id}${tx.taskId ? ` · ${tx.taskId}` : ""} · ${toLocalIsoDate(tx.createdAt)}`,
+          xp: tx.amount,
+        }));
+    }
+    return progress.activities.slice(0, 8);
+  }, [xpTransactions, progress.activities]);
 
   const handleExportJson = async () => {
     try {
@@ -260,7 +350,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
       URL.revokeObjectURL(url);
       setBackupFeedback({
         type: "success",
-        message: `Exported ${backup.data.chapters.length} chapters, ${backup.data.missions.length} missions, and ${backup.data.studySessions.length} sessions.`,
+        message: `Exported ${backup.data.chapters.length} chapters, ${backup.data.studyTasks?.length ?? 0} tasks, ${backup.data.revisionItems?.length ?? 0} revisions, and ${backup.data.studySessions.length} sessions.`,
       });
     } catch (err) {
       setBackupFeedback({
@@ -289,7 +379,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
       onPreferencesRestored(restoredPrefs);
       setBackupFeedback({
         type: "success",
-        message: `Restored ${validation.backup.data.chapters.length} chapters and ${validation.backup.data.progress.xp} XP from backup.`,
+        message: `Restored ${validation.backup.data.chapters.length} chapters, ${validation.backup.data.studyTasks?.length ?? 0} tasks, ${validation.backup.data.revisionItems?.length ?? 0} revisions, and ${validation.backup.data.progress.xp} XP.`,
       });
     } catch (err) {
       setBackupFeedback({
@@ -338,7 +428,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
 
         <div className="relative p-6 sm:p-7 space-y-6">
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-center">
-            {/* Left: Greeting + Rank & Animated XP Progression */}
+            {/* Left: Greeting + Level, Rank & Animated XP Progression */}
             <div className="lg:col-span-7 space-y-5">
               <div className="space-y-1.5">
                 <p className="text-xs font-medium text-sky-700 dark:text-sky-400">
@@ -348,7 +438,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
                   {getTimeGreeting()}, {rank.title}
                 </h2>
                 <p className="text-sm text-slate-600 dark:text-slate-400 max-w-xl">
-                  Track your six Class 12 subjects, complete chapter study missions, and build consistent focus momentum.
+                  Execute your daily study tasks, build real focus streaks, and track spaced revisions across all six Class 12 subjects.
                 </p>
               </div>
 
@@ -356,11 +446,11 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
                 <div className="flex items-center gap-3.5 shrink-0">
                   <RankEmblem level={rank.level} size={48} />
                   <div>
-                    <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
-                      Tier {rank.level} · {rank.subtitle}
+                    <div className="text-xs font-mono tabular-nums font-medium text-sky-700 dark:text-sky-400">
+                      Level {levelInfo.level} · Tier {rank.level}
                     </div>
                     <div className="font-display text-base font-semibold text-slate-900 dark:text-slate-100">
-                      {rank.title} Rank
+                      {rank.title} · {rank.subtitle}
                     </div>
                   </div>
                 </div>
@@ -371,15 +461,16 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
                       {progress.xp} XP
                     </span>
                     <span className="font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                      {levelInfo.xpNeededForNext} XP to Lv.{levelInfo.level + 1}
                       {nextRank
-                        ? `${xpToNext} XP to ${nextRank.title}`
-                        : "Maximum Rank Reached"}
+                        ? ` · ${Math.max(0, nextRank.minXp - progress.xp)} XP to ${nextRank.title}`
+                        : ""}
                     </span>
                   </div>
                   <div className="w-full h-2 bg-slate-100 dark:bg-slate-900/90 rounded-full overflow-hidden border border-slate-200/70 dark:border-slate-800">
                     <div
                       className="h-full rounded-full bg-gradient-to-r from-sky-500 via-violet-500 to-amber-400 transition-[width] duration-500 ease-out"
-                      style={{ width: `${rankProgressPct}%` }}
+                      style={{ width: `${levelInfo.progressPercent}%` }}
                     />
                   </div>
                 </div>
@@ -410,10 +501,10 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
                 </div>
                 <div>
                   <div className="text-xs text-slate-500 dark:text-slate-400">
-                    Total Deep Work
+                    Focus Today / Week / Total
                   </div>
-                  <div className="font-mono tabular-nums text-lg font-semibold text-sky-700 dark:text-sky-400">
-                    {totalFocusMinutes} mins
+                  <div className="font-mono tabular-nums text-sm font-semibold text-sky-700 dark:text-sky-400">
+                    {todayMinutes}m / {weeklyFocus.totalMinutes}m / {totalFocusMinutes}m
                   </div>
                 </div>
               </div>
@@ -447,10 +538,10 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
               </div>
             </div>
 
-            {/* Daily Focus Goal + 7-Day Activity Bars */}
+            {/* Daily & Weekly Study Goals + 7-Day Activity Bars */}
             <div className="rounded-xl p-4 bg-slate-50/90 dark:bg-[#080D1B]/85 border border-slate-200/80 dark:border-slate-800/90 space-y-2.5">
               <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
-                <span>Daily Focus Goal</span>
+                <span>Today&apos;s & Weekly Goals</span>
                 <Trophy className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" />
               </div>
               <div className="flex items-baseline justify-between gap-2">
@@ -470,10 +561,34 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
                   <option value={240}>240m</option>
                 </select>
               </div>
-              {/* 7-day real focus bar chart */}
+
+              <div className="space-y-1 text-[11px] font-mono tabular-nums">
+                <div className="flex items-center justify-between text-slate-600 dark:text-slate-400">
+                  <span>
+                    Daily ({dailyGoalPct}%) {dailyGoalClaimed ? "· +50 XP claimed" : "· +50 XP goal"}
+                  </span>
+                  <span
+                    className={
+                      weeklyGoalClaimed
+                        ? "text-amber-600 dark:text-amber-400"
+                        : "text-slate-500 dark:text-slate-400"
+                    }
+                  >
+                    Week: {weeklyFocus.totalMinutes}/{weeklyGoalTarget}m ({weeklyGoalPct}%)
+                  </span>
+                </div>
+                <div className="w-full h-1.5 bg-slate-200 dark:bg-slate-800 rounded-full overflow-hidden">
+                  <div
+                    className="h-full rounded-full bg-gradient-to-r from-sky-500 to-violet-500 transition-[width] duration-500"
+                    style={{ width: `${dailyGoalPct}%` }}
+                  />
+                </div>
+              </div>
+
+              {/* Mon-Sun real focus bar chart */}
               <div className="pt-1">
-                <div className="flex items-end justify-between gap-1.5 h-9">
-                  {weeklyActivity.map((day) => {
+                <div className="flex items-end justify-between gap-1.5 h-8">
+                  {weeklyFocus.dailyBreakdown.map((day) => {
                     const barPct =
                       day.minutes === 0
                         ? 8
@@ -503,55 +618,70 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
                     );
                   })}
                 </div>
-                <div className="flex items-center justify-between text-[10px] font-mono tabular-nums text-slate-500 dark:text-slate-400 mt-1">
-                  <span>{dailyGoalPct}% today</span>
-                  <span>Last 7 days</span>
-                </div>
               </div>
             </div>
 
-            {/* Study Streak Matrix */}
+            {/* Real Study Streak Matrix */}
             <div className="rounded-xl p-4 bg-slate-50/90 dark:bg-[#080D1B]/85 border border-slate-200/80 dark:border-slate-800/90 space-y-2.5">
               <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
-                <span>Study Streak</span>
+                <span>Study Streak (Min {streakMinMinutes}m/day)</span>
                 <Flame className="w-3.5 h-3.5 text-amber-500 dark:text-amber-400" />
               </div>
               <div className="flex items-baseline justify-between gap-2">
-                <span className="font-mono tabular-nums text-2xl font-bold text-slate-900 dark:text-slate-50">
-                  {progress.streakDays} {progress.streakDays === 1 ? "day" : "days"}
-                </span>
-                <span
-                  className={`text-[11px] font-medium ${
-                    streakActiveToday
-                      ? "text-amber-600 dark:text-amber-400"
-                      : "text-slate-500 dark:text-slate-400"
-                  }`}
+                <div>
+                  <span className="font-mono tabular-nums text-2xl font-bold text-slate-900 dark:text-slate-50">
+                    {streakResult.currentStreak}{" "}
+                    {streakResult.currentStreak === 1 ? "day" : "days"}
+                  </span>
+                  <span className="ml-2 font-mono tabular-nums text-[11px] text-slate-500 dark:text-slate-400">
+                    Best: {streakResult.longestStreak}d
+                  </span>
+                </div>
+                <select
+                  aria-label="Minimum daily focus minutes for streak"
+                  value={streakMinMinutes}
+                  onChange={(e) => onUpdateStreakMinMinutes(Number(e.target.value))}
+                  className="bg-transparent border-b border-slate-300 dark:border-slate-700 text-xs font-mono text-slate-700 dark:text-slate-300 focus:outline-none focus:border-sky-500"
                 >
-                  {streakActiveToday ? "Secured today" : "Log a block today"}
-                </span>
+                  <option value={15}>15m min</option>
+                  <option value={25}>25m min</option>
+                  <option value={45}>45m min</option>
+                  <option value={60}>60m min</option>
+                </select>
               </div>
-              <div className="grid grid-cols-7 gap-1.5 pt-1">
-                {weeklyActivity.map((day) => {
-                  const active =
-                    day.minutes > 0 ||
-                    (day.isToday && progress.lastStudyDate === todayIso);
+              <div className="text-[11px] font-medium">
+                {streakResult.todayQualified ? (
+                  <span className="text-amber-600 dark:text-amber-400">
+                    Today qualified ({todayMinutes}/{streakMinMinutes}m)
+                  </span>
+                ) : (
+                  <span className="text-slate-500 dark:text-slate-400">
+                    {todayMinutes}/{streakMinMinutes}m logged today toward streak
+                  </span>
+                )}
+              </div>
+              <div className="grid grid-cols-7 gap-1.5 pt-0.5">
+                {weeklyFocus.dailyBreakdown.map((day) => {
+                  const qualified = streakResult.qualifyingDates.has(day.iso);
                   return (
                     <div
                       key={day.iso}
-                      title={`${day.iso}: ${day.minutes} mins`}
+                      title={`${day.iso}: ${day.minutes}m`}
                       className="flex flex-col items-center gap-1"
                     >
                       <div
                         className={`w-full h-3 rounded-sm border transition-colors ${
-                          active
+                          qualified
                             ? "bg-amber-500/85 dark:bg-amber-400/85 border-amber-400/60"
-                            : day.isToday
-                              ? "bg-slate-200/80 dark:bg-slate-800/90 border-sky-500/50"
-                              : "bg-slate-200/60 dark:bg-slate-800/70 border-transparent"
+                            : day.minutes > 0
+                              ? "bg-sky-500/35 dark:bg-sky-400/30 border-sky-400/40"
+                              : day.isToday
+                                ? "bg-slate-200/80 dark:bg-slate-800/90 border-sky-500/50"
+                                : "bg-slate-200/60 dark:bg-slate-800/70 border-transparent"
                         }`}
                       />
                       <span className="text-[10px] font-mono text-slate-500 dark:text-slate-400">
-                        {day.shortLabel}
+                        {day.label.slice(0, 1)}
                       </span>
                     </div>
                   );
@@ -561,6 +691,202 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
           </div>
         </div>
       </section>
+
+      {/* Today's Planned Tasks & Upcoming/Overdue Revisions */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+        {/* Today's Planned Study Tasks */}
+        <section className="lg:col-span-6 bg-white/95 dark:bg-[#0D1426]/90 backdrop-blur-sm border border-slate-200/90 dark:border-slate-800/90 rounded-2xl p-6 space-y-4">
+          <div className="flex items-center justify-between gap-3">
+            <div>
+              <h3 className="font-display text-base font-semibold text-slate-900 dark:text-slate-100">
+                Today&apos;s Planned Tasks
+              </h3>
+              <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                {todayIso} ·{" "}
+                {overdueTasks.length > 0 ? (
+                  <span className="text-rose-600 dark:text-rose-400 font-medium">
+                    {overdueTasks.length} overdue in Planner
+                  </span>
+                ) : (
+                  "No overdue tasks"
+                )}
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => onNavigateTab("planner")}
+              className="inline-flex items-center gap-1 text-xs font-medium text-sky-600 dark:text-sky-400 hover:underline whitespace-nowrap shrink-0"
+            >
+              <span>Open Planner</span>
+              <ArrowRight className="w-3.5 h-3.5" />
+            </button>
+          </div>
+
+          {todayTasks.length === 0 ? (
+            <div className="py-6 text-center space-y-2 text-xs text-slate-500 dark:text-slate-400">
+              <ListChecks className="w-5 h-5 mx-auto text-slate-400" />
+              <p>No study tasks scheduled for today ({todayIso}).</p>
+              <button
+                type="button"
+                onClick={() => onNavigateTab("planner")}
+                className="px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+              >
+                Plan Today&apos;s Study Block
+              </button>
+            </div>
+          ) : (
+            <div className="divide-y divide-slate-200/80 dark:divide-slate-800/80">
+              {todayTasks.slice(0, 5).map((task) => {
+                const subj = getSubjectById(task.subjectId, subjects);
+                const theme = getSubjectVisualTheme(task.subjectId);
+                const xpReward =
+                  task.status === "completed" &&
+                  typeof task.xpAwardedAmount === "number" &&
+                  task.xpAwardedAmount > 0
+                    ? task.xpAwardedAmount
+                    : calculateTaskCompletionXp(task.priority);
+                const isToggling = togglingTaskIds.has(task.id);
+                return (
+                  <div
+                    key={task.id}
+                    className="py-3 first:pt-0 last:pb-0 flex items-center justify-between gap-3"
+                  >
+                    <div className="flex items-start gap-2.5 min-w-0">
+                      <button
+                        type="button"
+                        disabled={isToggling}
+                        onClick={() => handleToggleTodayTask(task.id)}
+                        aria-label={`Toggle ${task.title}`}
+                        className={`mt-0.5 w-4 h-4 rounded border flex items-center justify-center shrink-0 transition-colors disabled:opacity-50 ${
+                          task.status === "completed"
+                            ? "bg-sky-600 border-sky-600 text-white"
+                            : "border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900"
+                        }`}
+                      >
+                        {task.status === "completed" ? (
+                          <Check className="w-3 h-3 stroke-[2.5]" />
+                        ) : null}
+                      </button>
+                      <div className="min-w-0">
+                        <div className="text-xs text-slate-500 dark:text-slate-400">
+                          <span className={`font-semibold ${theme.textClass}`}>
+                            {subj.shortName}
+                          </span>{" "}
+                          · {task.priority} · {task.plannedMinutes}m · +{xpReward} XP
+                        </div>
+                        <div
+                          className={`text-sm font-medium truncate ${
+                            task.status === "completed"
+                              ? "line-through text-slate-400 dark:text-slate-500"
+                              : "text-slate-900 dark:text-slate-100"
+                          }`}
+                        >
+                          {task.title}
+                        </div>
+                      </div>
+                    </div>
+                    {task.status === "pending" ? (
+                      <button
+                        type="button"
+                        onClick={() => onStartFocusFromTask(task)}
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 whitespace-nowrap shrink-0"
+                      >
+                        <Play className="w-3 h-3" />
+                        <span>Focus</span>
+                      </button>
+                    ) : null}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </section>
+
+        {/* Upcoming & Overdue Revisions */}
+        <section className="lg:col-span-6 bg-white/95 dark:bg-[#0D1426]/90 backdrop-blur-sm border border-slate-200/90 dark:border-slate-800/90 rounded-2xl p-6 space-y-4">
+          <div className="flex items-center justify-between gap-3">
+            <div>
+              <h3 className="font-display text-base font-semibold text-slate-900 dark:text-slate-100">
+                Spaced Revision Queue
+              </h3>
+              <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 font-mono tabular-nums">
+                {revisionSchedule.overdue.length} overdue ·{" "}
+                {revisionSchedule.dueToday.length} due today ·{" "}
+                {revisionSchedule.upcoming.length} upcoming
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => onNavigateTab("revisions")}
+              className="inline-flex items-center gap-1 text-xs font-medium text-sky-600 dark:text-sky-400 hover:underline whitespace-nowrap shrink-0"
+            >
+              <span>Open Revisions</span>
+              <ArrowRight className="w-3.5 h-3.5" />
+            </button>
+          </div>
+
+          {priorityRevisions.length === 0 ? (
+            <div className="py-6 text-center space-y-2 text-xs text-slate-500 dark:text-slate-400">
+              <CalendarClock className="w-5 h-5 mx-auto text-slate-400" />
+              <p>No active spaced revisions scheduled yet.</p>
+              <button
+                type="button"
+                onClick={() => onNavigateTab("revisions")}
+                className="px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+              >
+                Schedule Chapter Revision
+              </button>
+            </div>
+          ) : (
+            <div className="divide-y divide-slate-200/80 dark:divide-slate-800/80">
+              {priorityRevisions.map(({ item, tag, urgent }) => {
+                const subj = getSubjectById(item.subjectId, subjects);
+                const theme = getSubjectVisualTheme(item.subjectId);
+                return (
+                  <div
+                    key={item.id}
+                    className="py-3 first:pt-0 last:pb-0 flex items-center justify-between gap-3"
+                  >
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2 text-xs">
+                        <span className={`font-semibold ${theme.textClass}`}>
+                          {subj.shortName}
+                        </span>
+                        <span aria-hidden="true" className="text-slate-400">
+                          ·
+                        </span>
+                        <span
+                          className={`font-mono ${
+                            urgent
+                              ? "text-rose-600 dark:text-rose-400 font-semibold"
+                              : "text-slate-500 dark:text-slate-400"
+                          }`}
+                        >
+                          {tag}
+                        </span>
+                        <span className="text-slate-400">
+                          · Cycle {item.cycleIndex + 1}/5 ({item.intervalDays}d)
+                        </span>
+                      </div>
+                      <div className="text-sm font-medium text-slate-900 dark:text-slate-100 truncate mt-0.5">
+                        {item.chapterTitle}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => completeRevisionItem({ revisionId: item.id })}
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium rounded-lg bg-sky-600 hover:bg-sky-500 text-white whitespace-nowrap shrink-0"
+                    >
+                      <CheckCircle2 className="w-3.5 h-3.5" />
+                      <span>Reviewed</span>
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </section>
+      </div>
 
       {/* Subject Mastery Arcs */}
       <section className="space-y-4">
@@ -629,10 +955,21 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
         </div>
       </section>
 
-      {/* Priority Weak-Subject Diagnostic + Active Queue + Recent XP Ledger */}
+      {/* Priority Subject Diagnostics + Weak Chapter Analysis + Achievements + XP Ledger */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
         <div className="lg:col-span-7 space-y-6">
-          {/* Weak-Subject Overview */}
+          {/* Weak Chapter Analysis Summary (Module 6) */}
+          <WeakChaptersPanel
+            subjects={subjects}
+            chapters={chapters}
+            sessions={sessions}
+            revisions={revisions}
+            practiceLogs={practiceLogs}
+            onStartFocusOnChapter={onStartFocusOnChapter}
+            compact
+          />
+
+          {/* Priority Subject Diagnostics */}
           <section className="bg-white/95 dark:bg-[#0D1426]/90 backdrop-blur-sm border border-slate-200/90 dark:border-slate-800/90 rounded-2xl p-6 space-y-4">
             <div className="flex items-center justify-between gap-3">
               <div>
@@ -690,77 +1027,9 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
               </div>
             )}
           </section>
-
-          {/* Active Study Queue */}
-          <section className="bg-white/95 dark:bg-[#0D1426]/90 backdrop-blur-sm border border-slate-200/90 dark:border-slate-800/90 rounded-2xl p-6 space-y-4">
-            <div className="flex items-center justify-between gap-4">
-              <div>
-                <h3 className="font-display text-base font-semibold text-slate-900 dark:text-slate-100">
-                  Active Study Queue
-                </h3>
-                <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                  Chapters with pending progress in your local database
-                </p>
-              </div>
-              <Target className="w-4 h-4 text-sky-600 dark:text-sky-400 shrink-0" />
-            </div>
-
-            {revisionQueue.length === 0 ? (
-              <div className="py-8 text-center text-sm text-slate-500 dark:text-slate-400">
-                All chapters in your database are Mastered (100%). Add new chapters in Syllabus Manager or run a Focus Timer block.
-              </div>
-            ) : (
-              <div className="divide-y divide-slate-200/80 dark:divide-slate-800/80">
-                {revisionQueue.map((chapter) => {
-                  const subj = getSubjectById(chapter.subjectId, subjects);
-                  const theme = getSubjectVisualTheme(chapter.subjectId);
-                  return (
-                    <div
-                      key={chapter.id}
-                      className="py-3.5 first:pt-0 last:pb-0 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
-                    >
-                      <div className="min-w-0">
-                        <div className="flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
-                          <span className={`font-semibold ${theme.textClass}`}>
-                            {subj.shortName}
-                          </span>
-                          <span aria-hidden="true">·</span>
-                          <span>{chapter.status}</span>
-                          <span aria-hidden="true">·</span>
-                          <span className="font-mono tabular-nums">
-                            {chapter.progressPercent}% done
-                          </span>
-                        </div>
-                        <p className="text-sm font-medium text-slate-900 dark:text-slate-100 truncate mt-0.5">
-                          {chapter.title}
-                        </p>
-                      </div>
-                      <div className="flex items-center gap-2 shrink-0">
-                        <button
-                          type="button"
-                          onClick={() => onStartFocusOnChapter(chapter)}
-                          className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 active:scale-[0.98] transition-all whitespace-nowrap shrink-0"
-                        >
-                          <Play className="w-3 h-3" />
-                          <span>Focus</span>
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => onSelectSubject(chapter.subjectId)}
-                          className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg bg-sky-600 hover:bg-sky-500 text-white active:scale-[0.98] transition-all whitespace-nowrap shrink-0"
-                        >
-                          <span>Edit Chapter</span>
-                        </button>
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-          </section>
         </div>
 
-        {/* Right Column: Achievements + Recent XP Ledger */}
+        {/* Right Column: Achievements + Auditable XP History */}
         <div className="lg:col-span-5 space-y-6">
           {/* Achievement Medallions */}
           <section className="bg-white/95 dark:bg-[#0D1426]/90 backdrop-blur-sm border border-slate-200/90 dark:border-slate-800/90 rounded-2xl p-6 space-y-4">
@@ -823,25 +1092,30 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
             </div>
           </section>
 
-          {/* Recent XP Ledger */}
+          {/* Auditable XP Ledger */}
           <section className="bg-white/95 dark:bg-[#0D1426]/90 backdrop-blur-sm border border-slate-200/90 dark:border-slate-800/90 rounded-2xl p-6 space-y-4">
-            <div>
-              <h3 className="font-display text-base font-semibold text-slate-900 dark:text-slate-100">
-                Recent XP Ledger
-              </h3>
-              <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                Completed missions and focus sessions stored in IndexedDB
-              </p>
+            <div className="flex items-baseline justify-between gap-2">
+              <div>
+                <h3 className="font-display text-base font-semibold text-slate-900 dark:text-slate-100">
+                  Auditable XP History
+                </h3>
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                  Unique reward transactions stored in IndexedDB
+                </p>
+              </div>
+              <span className="font-mono tabular-nums text-xs text-slate-500 dark:text-slate-400">
+                {xpTransactions.length} entries
+              </span>
             </div>
 
-            {progress.activities.length === 0 ? (
+            {recentLedger.length === 0 ? (
               <div className="py-8 text-center text-sm text-slate-500 dark:text-slate-400">
                 <BookOpen className="w-5 h-5 mx-auto mb-2 text-slate-400" />
-                No XP logged yet. Complete a chapter mission or focus session to begin.
+                No XP transactions yet. Complete a task, mission, revision, or focus session to earn XP.
               </div>
             ) : (
               <div className="divide-y divide-slate-200/80 dark:divide-slate-800/80">
-                {progress.activities.slice(0, 6).map((item) => (
+                {recentLedger.map((item) => (
                   <div
                     key={item.id}
                     className="py-3 first:pt-0 last:pb-0 flex items-start justify-between gap-3"
@@ -854,8 +1128,14 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
                         {item.detail}
                       </p>
                     </div>
-                    <span className="font-mono tabular-nums text-xs font-semibold text-amber-700 dark:text-amber-400 whitespace-nowrap shrink-0">
-                      +{item.xp} XP
+                    <span
+                      className={`font-mono tabular-nums text-xs font-semibold whitespace-nowrap shrink-0 ${
+                        item.xp < 0
+                          ? "text-rose-600 dark:text-rose-400"
+                          : "text-amber-700 dark:text-amber-400"
+                      }`}
+                    >
+                      {item.xp < 0 ? `${item.xp} XP` : `+${item.xp} XP`}
                     </span>
                   </div>
                 ))}
@@ -877,7 +1157,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
               <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
                 Stored offline in IndexedDB (Dexie schema v{progress.schemaVersion}) ·{" "}
                 <span className="font-mono tabular-nums">
-                  {chapters.length} chapters · {sessions.length} sessions
+                  {chapters.length} chapters · {tasks.length} tasks · {revisions.length} revisions · {sessions.length} sessions
                 </span>
               </p>
             </div>
@@ -960,7 +1240,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
                   Reset Local Study Database
                 </h4>
                 <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-                  This clears all custom chapters, missions, study sessions, and XP, restoring clean CBSE 2026–27 placeholder slots. Export a JSON backup first if you want to keep your records.
+                  This clears all custom chapters, tasks, revisions, missions, study sessions, practice logs, and XP, restoring clean CBSE 2026–27 placeholder slots. Export a JSON backup first if you want to keep your records.
                 </p>
               </div>
               <button

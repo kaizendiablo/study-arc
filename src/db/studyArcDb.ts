@@ -10,14 +10,21 @@ import type {
   ChapterRecord,
   ChapterReferenceStatus,
   ChapterStatus,
+  FocusMode,
   MissionKey,
   MissionRecord,
+  PracticeLogRecord,
   ProgressRecord,
+  RevisionItemRecord,
   StudyArcBackup,
   StudySessionLog,
+  StudyTaskRecord,
   SubjectId,
   SubjectRecord,
+  TaskPriority,
   UserPreferences,
+  XpSourceType,
+  XpTransactionRecord,
 } from "../types";
 import {
   LEGACY_STORAGE_KEY,
@@ -25,10 +32,24 @@ import {
   MILESTONE_XP,
   defaultPercentForStatus,
   deriveStatusFromPercent,
+  getTodayIso,
   loadPreferences,
   savePreferences,
-  updateStreakFromProgress,
+  toLocalIsoDate,
 } from "../utils/gamification";
+import {
+  REWARD_RULES,
+  calculateFocusSessionXp,
+  calculateTaskCompletionXp,
+} from "../utils/xpEngine";
+import {
+  calculateStudyStreak,
+  getWeeklyFocusMinutes,
+} from "../utils/streakEngine";
+import {
+  advanceRevisionOnCompletion,
+  buildNewRevisionItem,
+} from "../utils/revisionEngine";
 
 export const UNAVAILABLE_CHAPTER_ID = "unavailable";
 
@@ -44,6 +65,36 @@ const VALID_CHAPTER_REF_STATUSES: ChapterReferenceStatus[] = [
   "linked",
   "unavailable",
 ];
+const VALID_TASK_PRIORITIES: TaskPriority[] = ["Low", "Medium", "High"];
+
+export function isValidIsoCalendarDate(value: unknown): value is string {
+  if (typeof value !== "string") return false;
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value.trim());
+  if (!match) return false;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  if (month < 1 || month > 12 || day < 1 || day > 31) return false;
+  const check = new Date(Date.UTC(year, month - 1, day, 12, 0, 0));
+  return (
+    check.getUTCFullYear() === year &&
+    check.getUTCMonth() === month - 1 &&
+    check.getUTCDate() === day
+  );
+}
+
+export function sanitizePlannedMinutes(value: unknown, fallback = 25): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) {
+    return fallback;
+  }
+  return Math.min(240, Math.max(5, Math.round(value)));
+}
+
+let txSeqCounter = 0;
+function nextUniqueTxId(prefix = "tx"): string {
+  txSeqCounter += 1;
+  return `${prefix}-${Date.now()}-${txSeqCounter}-${Math.random().toString(36).slice(2, 6)}`;
+}
 
 export class StudyArcDatabase extends Dexie {
   subjects!: Table<SubjectRecord, SubjectId>;
@@ -51,6 +102,10 @@ export class StudyArcDatabase extends Dexie {
   missions!: Table<MissionRecord, string>;
   studySessions!: Table<StudySessionLog, string>;
   progress!: Table<ProgressRecord, string>;
+  studyTasks!: Table<StudyTaskRecord, string>;
+  revisionItems!: Table<RevisionItemRecord, string>;
+  xpTransactions!: Table<XpTransactionRecord, string>;
+  practiceLogs!: Table<PracticeLogRecord, string>;
 
   constructor(dbName = "study_arc_db") {
     super(dbName);
@@ -118,6 +173,69 @@ export class StudyArcDatabase extends Dexie {
           .toCollection()
           .modify((p) => {
             p.schemaVersion = 3;
+          });
+      });
+
+    this.version(4)
+      .stores({
+        subjects: "&id, code, academicYear, order",
+        chapters: "&id, subjectId, status, academicYear, order",
+        missions: "&id, chapterId, subjectId, key, completed",
+        studySessions: "&id, subjectId, chapterId, completedAt",
+        progress: "&id",
+        studyTasks: "&id, subjectId, chapterId, plannedDate, status, priority",
+        revisionItems: "&id, subjectId, chapterId, nextDueDate, status",
+        xpTransactions: "&id, &sourceKey, sourceType, createdAt",
+        practiceLogs: "&id, subjectId, chapterId, recordedAt",
+      })
+      .upgrade(async (tx) => {
+        const [prog, missions] = await Promise.all([
+          tx.table<ProgressRecord>("progress").get("main"),
+          tx.table<MissionRecord>("missions").toArray(),
+        ]);
+
+        const txTable = tx.table<XpTransactionRecord>("xpTransactions");
+        const existingTxCount = await txTable.count();
+        if (existingTxCount === 0) {
+          const now = new Date().toISOString();
+          const seedTx: XpTransactionRecord[] = [];
+          if (prog && prog.xp > 0) {
+            seedTx.push({
+              id: "tx-legacy-baseline",
+              sourceKey: "legacy:phase2_baseline",
+              sourceType: "legacy_baseline",
+              amount: prog.xp,
+              label: "Historical Study Balance",
+              detail: "Migrated from Study Arc schema v3",
+              createdAt: prog.updatedAt || now,
+            });
+          }
+          for (const m of missions) {
+            if (m.completed) {
+              seedTx.push({
+                id: `tx-legacy-mission-${m.id}`,
+                sourceKey: `mission:${m.id}`,
+                sourceType: "chapter_mission",
+                amount: 0,
+                label: m.title,
+                detail: "Completed prior to Phase 3 ledger migration",
+                createdAt: m.completedAt || now,
+              });
+            }
+          }
+          if (seedTx.length > 0) {
+            await txTable.bulkPut(seedTx);
+          }
+        }
+
+        await tx
+          .table<ProgressRecord>("progress")
+          .toCollection()
+          .modify((p) => {
+            p.schemaVersion = 4;
+            if (typeof p.longestStreakDays !== "number") {
+              p.longestStreakDays = p.streakDays ?? 0;
+            }
           });
       });
   }
@@ -267,11 +385,118 @@ function createEmptyProgressRecord(): ProgressRecord {
     id: "main",
     xp: 0,
     streakDays: 0,
+    longestStreakDays: 0,
     lastStudyDate: null,
-    schemaVersion: 3,
+    schemaVersion: 4,
     activities: [],
     updatedAt: new Date().toISOString(),
   };
+}
+
+async function grantUniqueXpInTx(
+  targetDb: StudyArcDatabase,
+  params: {
+    sourceKey: string;
+    sourceType: XpSourceType;
+    amount: number;
+    label: string;
+    detail: string;
+    timestamp?: string;
+  }
+): Promise<{ awarded: boolean; amount: number; transaction?: XpTransactionRecord }> {
+  const safeAmount = Math.max(0, Math.round(params.amount));
+  if (safeAmount <= 0) return { awarded: false, amount: 0 };
+
+  const existing = await targetDb.xpTransactions
+    .where("sourceKey")
+    .equals(params.sourceKey)
+    .first();
+  if (existing) {
+    return { awarded: false, amount: 0, transaction: existing };
+  }
+
+  const createdAt = params.timestamp ?? new Date().toISOString();
+  const txRecord: XpTransactionRecord = {
+    id: `tx-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    sourceKey: params.sourceKey,
+    sourceType: params.sourceType,
+    amount: safeAmount,
+    label: params.label,
+    detail: params.detail,
+    createdAt,
+  };
+  await targetDb.xpTransactions.put(txRecord);
+
+  const prog = (await targetDb.progress.get("main")) ?? createEmptyProgressRecord();
+  await targetDb.progress.put({
+    ...prog,
+    xp: prog.xp + safeAmount,
+    activities: [
+      {
+        id: `act-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        label: params.label,
+        detail: params.detail,
+        xp: safeAmount,
+        timestamp: createdAt,
+      },
+      ...prog.activities,
+    ].slice(0, 40),
+    updatedAt: new Date().toISOString(),
+  });
+
+  return { awarded: true, amount: safeAmount, transaction: txRecord };
+}
+
+async function syncStreakAndGoalsInTx(
+  targetDb: StudyArcDatabase,
+  preferencesOverride?: UserPreferences,
+  todayIsoOverride?: string
+): Promise<void> {
+  const prefs = preferencesOverride ?? loadPreferences();
+  const todayIso = todayIsoOverride ?? getTodayIso();
+  const [sessions, prog] = await Promise.all([
+    targetDb.studySessions.toArray(),
+    targetDb.progress.get("main"),
+  ]);
+
+  const currentProg = prog ?? createEmptyProgressRecord();
+  const streak = calculateStudyStreak({
+    sessions,
+    minDailyMinutes: prefs.streakMinMinutes ?? 25,
+    todayIso,
+    previousLongestStreak: currentProg.longestStreakDays ?? currentProg.streakDays,
+  });
+
+  await targetDb.progress.put({
+    ...currentProg,
+    streakDays: streak.currentStreak,
+    longestStreakDays: streak.longestStreak,
+    lastStudyDate: streak.lastQualifiedDate ?? currentProg.lastStudyDate,
+    updatedAt: new Date().toISOString(),
+  });
+
+  if (streak.todayMinutes >= prefs.dailyGoalMinutes) {
+    await grantUniqueXpInTx(targetDb, {
+      sourceKey: `daily_goal:${todayIso}`,
+      sourceType: "daily_goal",
+      amount: REWARD_RULES.dailyStudyGoalXp,
+      label: "Daily Study Goal Complete",
+      detail: `${streak.todayMinutes}/${prefs.dailyGoalMinutes}m on ${todayIso}`,
+    });
+  }
+
+  const weekly = getWeeklyFocusMinutes(sessions, todayIso);
+  const weeklyTarget =
+    prefs.dailyGoalMinutes * REWARD_RULES.weeklyGoalDaysMultiplier;
+  if (weekly.totalMinutes >= weeklyTarget) {
+    await grantUniqueXpInTx(targetDb, {
+      sourceKey: `weekly_goal:${weekly.weekStartIso}`,
+      sourceType: "weekly_goal",
+      amount: REWARD_RULES.weeklyStudyGoalXp,
+      label: "Weekly Study Goal Complete",
+      detail: `${weekly.totalMinutes}/${weeklyTarget}m (Week of ${weekly.weekStartIso})`,
+    });
+  }
 }
 
 let initPromise: Promise<void> | null = null;
@@ -287,14 +512,22 @@ export function initializeStudyDatabase(targetDb: StudyArcDatabase = db): Promis
       const prog = await targetDb.progress.get("main");
       if (!prog) {
         await targetDb.progress.put(createEmptyProgressRecord());
-      } else if ((prog.schemaVersion ?? 0) < 3) {
+      } else if ((prog.schemaVersion ?? 0) < 4) {
         await targetDb.progress.put({
           ...prog,
-          schemaVersion: 3,
+          schemaVersion: 4,
+          longestStreakDays: prog.longestStreakDays ?? prog.streakDays ?? 0,
           updatedAt: new Date().toISOString(),
         });
       }
       await reconcileStudySessionsInDb(targetDb);
+      await targetDb.transaction(
+        "rw",
+        [targetDb.studySessions, targetDb.xpTransactions, targetDb.progress],
+        async () => {
+          await syncStreakAndGoalsInTx(targetDb);
+        }
+      );
       return;
     }
 
@@ -353,9 +586,10 @@ export function initializeStudyDatabase(targetDb: StudyArcDatabase = db): Promis
           id: "main",
           xp: Math.max(0, Number(legacyData.xp) || 0),
           streakDays: Math.max(0, Number(legacyData.streakDays) || 0),
+          longestStreakDays: Math.max(0, Number(legacyData.streakDays) || 0),
           lastStudyDate: legacyData.lastStudyDate ?? null,
-          schemaVersion: 3,
-          activities: Array.isArray(legacyData.activities) ? legacyData.activities.slice(0, 30) : [],
+          schemaVersion: 4,
+          activities: Array.isArray(legacyData.activities) ? legacyData.activities.slice(0, 40) : [],
           updatedAt: new Date().toISOString(),
         }
       : createEmptyProgressRecord();
@@ -369,7 +603,14 @@ export function initializeStudyDatabase(targetDb: StudyArcDatabase = db): Promis
 
     await targetDb.transaction(
       "rw",
-      [targetDb.subjects, targetDb.chapters, targetDb.missions, targetDb.studySessions, targetDb.progress],
+      [
+        targetDb.subjects,
+        targetDb.chapters,
+        targetDb.missions,
+        targetDb.studySessions,
+        targetDb.progress,
+        targetDb.xpTransactions,
+      ],
       async () => {
         await targetDb.subjects.bulkPut(SUBJECTS);
         await targetDb.chapters.bulkPut(placeholders);
@@ -378,6 +619,17 @@ export function initializeStudyDatabase(targetDb: StudyArcDatabase = db): Promis
           await targetDb.studySessions.bulkPut(initialSessions);
         }
         await targetDb.progress.put(initialProgress);
+        if (initialProgress.xp > 0) {
+          await targetDb.xpTransactions.put({
+            id: "tx-legacy-baseline",
+            sourceKey: "legacy:phase2_baseline",
+            sourceType: "legacy_baseline",
+            amount: initialProgress.xp,
+            label: "Historical Study Balance",
+            detail: "Migrated from local storage",
+            createdAt: new Date().toISOString(),
+          });
+        }
       }
     );
   };
@@ -518,20 +770,49 @@ export async function deleteChapter(
 ): Promise<void> {
   await targetDb.transaction(
     "rw",
-    [targetDb.chapters, targetDb.missions, targetDb.studySessions],
+    [
+      targetDb.chapters,
+      targetDb.missions,
+      targetDb.studySessions,
+      targetDb.studyTasks,
+      targetDb.revisionItems,
+    ],
     async () => {
       await targetDb.chapters.delete(chapterId);
       await targetDb.missions.where("chapterId").equals(chapterId).delete();
-      const affectedSessions = await targetDb.studySessions
-        .where("chapterId")
-        .equals(chapterId)
-        .toArray();
+
+      const [affectedSessions, affectedTasks, affectedRevisions] = await Promise.all([
+        targetDb.studySessions.where("chapterId").equals(chapterId).toArray(),
+        targetDb.studyTasks.where("chapterId").equals(chapterId).toArray(),
+        targetDb.revisionItems.where("chapterId").equals(chapterId).toArray(),
+      ]);
+
       if (affectedSessions.length > 0) {
         await targetDb.studySessions.bulkPut(
           affectedSessions.map((session) => ({
             ...session,
             chapterId: UNAVAILABLE_CHAPTER_ID,
             chapterReferenceStatus: "unavailable",
+          }))
+        );
+      }
+      if (affectedTasks.length > 0) {
+        await targetDb.studyTasks.bulkPut(
+          affectedTasks.map((task) => ({
+            ...task,
+            chapterId: UNAVAILABLE_CHAPTER_ID,
+            chapterReferenceStatus: "unavailable",
+            updatedAt: new Date().toISOString(),
+          }))
+        );
+      }
+      if (affectedRevisions.length > 0) {
+        await targetDb.revisionItems.bulkPut(
+          affectedRevisions.map((rev) => ({
+            ...rev,
+            chapterId: UNAVAILABLE_CHAPTER_ID,
+            chapterReferenceStatus: "unavailable",
+            updatedAt: new Date().toISOString(),
           }))
         );
       }
@@ -545,7 +826,7 @@ export async function toggleMission(
 ): Promise<void> {
   await targetDb.transaction(
     "rw",
-    [targetDb.missions, targetDb.chapters, targetDb.progress],
+    [targetDb.missions, targetDb.chapters, targetDb.progress, targetDb.xpTransactions],
     async () => {
       const mission = await targetDb.missions.get(missionId);
       if (!mission) return;
@@ -558,7 +839,6 @@ export async function toggleMission(
       };
       await targetDb.missions.put(updatedMission);
 
-      // Recalculate parent chapter progress from its missions
       const chapterMissions = await targetDb.missions
         .where("chapterId")
         .equals(mission.chapterId)
@@ -578,35 +858,16 @@ export async function toggleMission(
         });
       }
 
-      const prog = (await targetDb.progress.get("main")) ?? createEmptyProgressRecord();
-      const xpDelta = nextCompleted ? mission.xp : -mission.xp;
-      const nextXp = Math.max(0, prog.xp + xpDelta);
-      const streak = nextCompleted
-        ? updateStreakFromProgress(prog)
-        : { streakDays: prog.streakDays, lastStudyDate: prog.lastStudyDate };
-      const subj = getSubjectById(mission.subjectId);
-
-      const nextActivities = nextCompleted
-        ? [
-            {
-              id: `act-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-              label: `${subj.shortName} · ${mission.title}`,
-              detail: chapter?.title ?? mission.chapterId,
-              xp: mission.xp,
-              timestamp: new Date().toISOString(),
-            },
-            ...prog.activities,
-          ].slice(0, 30)
-        : prog.activities;
-
-      await targetDb.progress.put({
-        ...prog,
-        xp: nextXp,
-        streakDays: streak.streakDays,
-        lastStudyDate: streak.lastStudyDate,
-        activities: nextActivities,
-        updatedAt: new Date().toISOString(),
-      });
+      if (nextCompleted) {
+        const subj = getSubjectById(mission.subjectId);
+        await grantUniqueXpInTx(targetDb, {
+          sourceKey: `mission:${mission.id}`,
+          sourceType: "chapter_mission",
+          amount: mission.xp,
+          label: `${subj.shortName} · ${mission.title}`,
+          detail: chapter?.title ?? mission.chapterId,
+        });
+      }
     }
   );
 }
@@ -617,61 +878,572 @@ export async function logStudySession(
     chapterId: string;
     chapterTitle: string;
     minutes: number;
+    plannedMinutes?: number;
+    mode?: Exclude<FocusMode, "short_break" | "long_break">;
     notes: string;
+    sessionKey?: string;
+    completedAt?: string;
   },
+  preferencesOverride?: UserPreferences,
   targetDb: StudyArcDatabase = db
-): Promise<StudySessionLog> {
-  const earnedXp = Math.max(10, Math.round(payload.minutes) * 2);
-  const completedAt = new Date().toISOString();
-  let createdSession!: StudySessionLog;
+): Promise<StudySessionLog | null> {
+  const actualMinutes = Math.round(payload.minutes);
+  // Only completed focus blocks (>= 1 full minute) count toward stats and XP
+  if (!Number.isFinite(actualMinutes) || actualMinutes < 1) {
+    return null;
+  }
+
+  const earnedXp = calculateFocusSessionXp({
+    minutes: actualMinutes,
+    mode: payload.mode,
+  });
+  const completedAt = payload.completedAt ?? new Date().toISOString();
+  const sessionId =
+    payload.sessionKey ??
+    `sess-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+  let createdSession: StudySessionLog | null = null;
 
   await targetDb.transaction(
     "rw",
-    [targetDb.chapters, targetDb.studySessions, targetDb.progress],
+    [
+      targetDb.chapters,
+      targetDb.studySessions,
+      targetDb.progress,
+      targetDb.xpTransactions,
+    ],
     async () => {
+      // Idempotency guard if same sessionKey is submitted twice
+      const existingSess = await targetDb.studySessions.get(sessionId);
+      if (existingSess) {
+        createdSession = existingSess;
+        return;
+      }
+
       const chapter = await targetDb.chapters.get(payload.chapterId);
       const isLinked = Boolean(chapter && chapter.subjectId === payload.subjectId);
       const resolvedTitle =
         isLinked && chapter ? chapter.title : payload.chapterTitle;
 
       createdSession = {
-        id: `sess-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        id: sessionId,
         subjectId: payload.subjectId,
         chapterId: isLinked && chapter ? chapter.id : UNAVAILABLE_CHAPTER_ID,
         chapterTitle: resolvedTitle,
         chapterReferenceStatus: isLinked ? "linked" : "unavailable",
-        minutes: Math.max(1, Math.round(payload.minutes)),
+        mode: payload.mode ?? "custom",
+        plannedMinutes: payload.plannedMinutes ?? actualMinutes,
+        minutes: actualMinutes,
         xpEarned: earnedXp,
         notes: payload.notes,
         completedAt,
       };
 
       await targetDb.studySessions.put(createdSession);
-      const prog = (await targetDb.progress.get("main")) ?? createEmptyProgressRecord();
-      const streak = updateStreakFromProgress(prog);
       const subj = getSubjectById(payload.subjectId);
-
-      await targetDb.progress.put({
-        ...prog,
-        xp: prog.xp + earnedXp,
-        streakDays: streak.streakDays,
-        lastStudyDate: streak.lastStudyDate,
-        activities: [
-          {
-            id: `act-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-            label: `Focus Block · ${subj.shortName}`,
-            detail: `${createdSession.minutes}m · ${resolvedTitle}`,
-            xp: earnedXp,
-            timestamp: completedAt,
-          },
-          ...prog.activities,
-        ].slice(0, 30),
-        updatedAt: new Date().toISOString(),
+      await grantUniqueXpInTx(targetDb, {
+        sourceKey: `session:${sessionId}`,
+        sourceType: "focus_session",
+        amount: earnedXp,
+        label: `Focus Block · ${subj.shortName}`,
+        detail: `${actualMinutes}m · ${resolvedTitle}`,
+        timestamp: completedAt,
       });
+
+      const resolvedDay = payload.completedAt
+        ? toLocalIsoDate(payload.completedAt) || undefined
+        : undefined;
+      await syncStreakAndGoalsInTx(
+        targetDb,
+        preferencesOverride,
+        resolvedDay
+      );
     }
   );
 
   return createdSession;
+}
+
+// ============================================================
+// MODULE 1 — DAILY STUDY PLANNER CRUD
+// ============================================================
+
+export async function createStudyTask(
+  input: {
+    title: string;
+    subjectId: SubjectId;
+    chapterId: string;
+    plannedDate: string;
+    plannedMinutes: number;
+    priority: TaskPriority;
+    notes?: string;
+  },
+  targetDb: StudyArcDatabase = db
+): Promise<StudyTaskRecord> {
+  const trimmedTitle = input.title.trim();
+  if (!trimmedTitle) {
+    throw new Error("Study task title is required.");
+  }
+
+  const now = new Date().toISOString();
+  let task!: StudyTaskRecord;
+
+  await targetDb.transaction(
+    "rw",
+    [targetDb.chapters, targetDb.studyTasks],
+    async () => {
+      const chapter = input.chapterId
+        ? await targetDb.chapters.get(input.chapterId)
+        : undefined;
+      const isLinked = Boolean(chapter && chapter.subjectId === input.subjectId);
+      task = {
+        id: `task-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        title: trimmedTitle,
+        subjectId: input.subjectId,
+        chapterId: isLinked && chapter ? chapter.id : UNAVAILABLE_CHAPTER_ID,
+        chapterTitle:
+          isLinked && chapter
+            ? chapter.title
+            : getSubjectById(input.subjectId).name,
+        chapterReferenceStatus: isLinked ? "linked" : "unavailable",
+        plannedDate: isValidIsoCalendarDate(input.plannedDate)
+          ? input.plannedDate.trim()
+          : getTodayIso(),
+        plannedMinutes: sanitizePlannedMinutes(input.plannedMinutes, 25),
+        priority: input.priority,
+        status: "pending",
+        notes: input.notes?.trim() ?? "",
+        completedAt: null,
+        createdAt: now,
+        updatedAt: now,
+      };
+      await targetDb.studyTasks.put(task);
+    }
+  );
+
+  return task;
+}
+
+export async function updateStudyTask(
+  taskId: string,
+  patch: {
+    title?: string;
+    subjectId?: SubjectId;
+    chapterId?: string;
+    plannedDate?: string;
+    plannedMinutes?: number;
+    priority?: TaskPriority;
+    notes?: string;
+  },
+  targetDb: StudyArcDatabase = db
+): Promise<StudyTaskRecord | undefined> {
+  return targetDb.transaction(
+    "rw",
+    [targetDb.chapters, targetDb.studyTasks],
+    async () => {
+      const current = await targetDb.studyTasks.get(taskId);
+      if (!current) return undefined;
+
+      const nextSubjectId = patch.subjectId ?? current.subjectId;
+      const subjectChanged = nextSubjectId !== current.subjectId;
+      const candidateChapterId = patch.chapterId ?? current.chapterId;
+      const chapter = candidateChapterId
+        ? await targetDb.chapters.get(candidateChapterId)
+        : undefined;
+      const isLinked = Boolean(chapter && chapter.subjectId === nextSubjectId);
+
+      const resolvedChapterId =
+        isLinked && chapter
+          ? chapter.id
+          : subjectChanged || patch.chapterId !== undefined
+            ? UNAVAILABLE_CHAPTER_ID
+            : current.chapterId;
+      const resolvedChapterTitle =
+        isLinked && chapter
+          ? chapter.title
+          : subjectChanged
+            ? getSubjectById(nextSubjectId).name
+            : patch.chapterId !== undefined && patch.chapterId === ""
+              ? getSubjectById(nextSubjectId).name
+              : current.chapterTitle;
+      const resolvedRefStatus = isLinked
+        ? "linked"
+        : subjectChanged || patch.chapterId !== undefined
+          ? "unavailable"
+          : current.chapterReferenceStatus;
+
+      const updated: StudyTaskRecord = {
+        ...current,
+        title: patch.title !== undefined ? patch.title.trim() || current.title : current.title,
+        subjectId: nextSubjectId,
+        chapterId: resolvedChapterId,
+        chapterTitle: resolvedChapterTitle,
+        chapterReferenceStatus: resolvedRefStatus,
+        plannedDate: isValidIsoCalendarDate(patch.plannedDate)
+          ? patch.plannedDate.trim()
+          : current.plannedDate,
+        plannedMinutes:
+          patch.plannedMinutes !== undefined
+            ? sanitizePlannedMinutes(patch.plannedMinutes, current.plannedMinutes)
+            : current.plannedMinutes,
+        priority: patch.priority ?? current.priority,
+        notes: patch.notes !== undefined ? patch.notes.trim() : current.notes,
+        updatedAt: new Date().toISOString(),
+      };
+
+      await targetDb.studyTasks.put(updated);
+      return updated;
+    }
+  );
+}
+
+export async function toggleStudyTaskComplete(
+  taskId: string,
+  targetDb: StudyArcDatabase = db
+): Promise<{
+  task?: StudyTaskRecord;
+  xpAwarded: number;
+  xpDelta: number;
+  transaction?: XpTransactionRecord;
+}> {
+  let xpAwarded = 0;
+  let xpDelta = 0;
+  let updatedTask: StudyTaskRecord | undefined;
+  let recordedTx: XpTransactionRecord | undefined;
+
+  await targetDb.transaction(
+    "rw",
+    [targetDb.studyTasks, targetDb.xpTransactions, targetDb.progress],
+    async () => {
+      const task = await targetDb.studyTasks.get(taskId);
+      if (!task) return;
+
+      const subj = getSubjectById(task.subjectId);
+      const now = new Date().toISOString();
+      const prog =
+        (await targetDb.progress.get("main")) ?? createEmptyProgressRecord();
+
+      if (task.status !== "completed") {
+        // Pending -> Completed: award configured XP once for this completion cycle
+        const nextCycle = (task.xpToggleCount ?? 0) + 1;
+        const legacyKey = `task:${task.id}`;
+        const legacyExists = await targetDb.xpTransactions
+          .where("sourceKey")
+          .equals(legacyKey)
+          .first();
+        const grantSourceKey =
+          nextCycle === 1 && !legacyExists
+            ? legacyKey
+            : `task:${task.id}:grant:${nextCycle}`;
+
+        const alreadyGrantedForKey = await targetDb.xpTransactions
+          .where("sourceKey")
+          .equals(grantSourceKey)
+          .first();
+
+        // Guard against duplicate grant if task somehow already holds an active reward
+        const hasActiveGrant = Boolean(
+          task.xpGrantTransactionId ||
+            (typeof task.xpAwardedAmount === "number" && task.xpAwardedAmount > 0)
+        );
+
+        let reward = 0;
+        if (!alreadyGrantedForKey && !hasActiveGrant) {
+          reward = Math.max(0, Math.round(calculateTaskCompletionXp(task.priority)));
+          if (reward > 0) {
+            const txId = nextUniqueTxId("tx");
+            recordedTx = {
+              id: txId,
+              sourceKey: grantSourceKey,
+              sourceType: "study_task",
+              taskId: task.id,
+              relatedTransactionId: null,
+              amount: reward,
+              label: `Task Done · ${subj.shortName}`,
+              detail: `${task.title} (${task.priority})`,
+              createdAt: now,
+            };
+            await targetDb.xpTransactions.put(recordedTx);
+
+            await targetDb.progress.put({
+              ...prog,
+              xp: Math.max(0, prog.xp + reward),
+              activities: [
+                {
+                  id: nextUniqueTxId("act"),
+                  label: recordedTx.label,
+                  detail: `${recordedTx.detail} · ${txId}`,
+                  xp: reward,
+                  timestamp: now,
+                },
+                ...prog.activities,
+              ].slice(0, 40),
+              updatedAt: now,
+            });
+          }
+        }
+
+        updatedTask = {
+          ...task,
+          status: "completed",
+          completedAt: now,
+          xpAwardedAmount: reward,
+          xpGrantTransactionId: recordedTx?.id ?? task.xpGrantTransactionId ?? null,
+          xpToggleCount: nextCycle,
+          updatedAt: now,
+        };
+        await targetDb.studyTasks.put(updatedTask);
+        xpAwarded = reward;
+        xpDelta = reward;
+      } else {
+        // Completed -> Pending: reverse the exact reward originally granted to this task
+        let originalGrantTx: XpTransactionRecord | undefined;
+        if (task.xpGrantTransactionId) {
+          originalGrantTx = await targetDb.xpTransactions.get(
+            task.xpGrantTransactionId
+          );
+        }
+        if (!originalGrantTx) {
+          // Support reversing tasks completed prior to xpGrantTransactionId tracking
+          const allTaskTx = await targetDb.xpTransactions
+            .filter(
+              (tx) =>
+                tx.sourceType === "study_task" &&
+                (tx.taskId === task.id ||
+                  tx.sourceKey === `task:${task.id}` ||
+                  tx.sourceKey.startsWith(`task:${task.id}:grant:`)) &&
+                tx.amount > 0
+            )
+            .toArray();
+          if (allTaskTx.length > 0) {
+            allTaskTx.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+            originalGrantTx = allTaskTx[0];
+          }
+        }
+
+        let actualDeducted = 0;
+        if (originalGrantTx && originalGrantTx.amount > 0) {
+          const reversalSourceKey = `task:${task.id}:reversal:${originalGrantTx.id}`;
+          const existingReversal = await targetDb.xpTransactions
+            .where("sourceKey")
+            .equals(reversalSourceKey)
+            .first();
+
+          if (!existingReversal) {
+            const targetReversal = Math.max(
+              0,
+              Math.round(
+                typeof task.xpAwardedAmount === "number" &&
+                  task.xpAwardedAmount > 0 &&
+                  task.xpGrantTransactionId === originalGrantTx.id
+                  ? task.xpAwardedAmount
+                  : originalGrantTx.amount
+              )
+            );
+            const nextXp = Math.max(0, prog.xp - targetReversal);
+            actualDeducted = prog.xp - nextXp;
+
+            const txId = nextUniqueTxId("tx");
+            recordedTx = {
+              id: txId,
+              sourceKey: reversalSourceKey,
+              sourceType: "study_task_reversal",
+              taskId: task.id,
+              relatedTransactionId: originalGrantTx.id,
+              amount: -actualDeducted,
+              label: `Task Reversed · ${subj.shortName}`,
+              detail: `${task.title} · Reversed ${originalGrantTx.id}`,
+              createdAt: now,
+            };
+            await targetDb.xpTransactions.put(recordedTx);
+
+            await targetDb.progress.put({
+              ...prog,
+              xp: nextXp,
+              activities: [
+                {
+                  id: nextUniqueTxId("act"),
+                  label: recordedTx.label,
+                  detail: `${recordedTx.detail} · ${txId}`,
+                  xp: -actualDeducted,
+                  timestamp: now,
+                },
+                ...prog.activities,
+              ].slice(0, 40),
+              updatedAt: now,
+            });
+          }
+        }
+
+        updatedTask = {
+          ...task,
+          status: "pending",
+          completedAt: null,
+          xpAwardedAmount: 0,
+          xpGrantTransactionId: null,
+          updatedAt: now,
+        };
+        await targetDb.studyTasks.put(updatedTask);
+        xpAwarded = 0;
+        xpDelta = -actualDeducted;
+      }
+    }
+  );
+
+  return {
+    task: updatedTask,
+    xpAwarded,
+    xpDelta,
+    transaction: recordedTx,
+  };
+}
+
+export async function deleteStudyTask(
+  taskId: string,
+  targetDb: StudyArcDatabase = db
+): Promise<void> {
+  await targetDb.studyTasks.delete(taskId);
+}
+
+// ============================================================
+// MODULE 5 — SPACED REVISION SCHEDULER CRUD
+// ============================================================
+
+export async function scheduleChapterRevision(
+  params: {
+    chapterId: string;
+    startDateIso?: string;
+  },
+  targetDb: StudyArcDatabase = db
+): Promise<RevisionItemRecord | undefined> {
+  return targetDb.transaction(
+    "rw",
+    [targetDb.chapters, targetDb.revisionItems],
+    async () => {
+      const chapter = await targetDb.chapters.get(params.chapterId);
+      if (!chapter) return undefined;
+
+      const existingActive = await targetDb.revisionItems
+        .where("chapterId")
+        .equals(chapter.id)
+        .filter((r) => r.status === "scheduled")
+        .first();
+      if (existingActive) return existingActive;
+
+      const item = buildNewRevisionItem({
+        chapter,
+        startDateIso: params.startDateIso,
+      });
+      await targetDb.revisionItems.put(item);
+      return item;
+    }
+  );
+}
+
+export async function completeRevisionItem(
+  params: {
+    revisionId: string;
+    completedDateIso?: string;
+    notes?: string;
+  },
+  targetDb: StudyArcDatabase = db
+): Promise<{ item?: RevisionItemRecord; xpAwarded: number }> {
+  let updated: RevisionItemRecord | undefined;
+  let xpAwarded = 0;
+
+  await targetDb.transaction(
+    "rw",
+    [targetDb.revisionItems, targetDb.xpTransactions, targetDb.progress],
+    async () => {
+      const current = await targetDb.revisionItems.get(params.revisionId);
+      if (!current || current.status === "completed_cycle") return;
+
+      const completedCycleNumber = current.cycleIndex + 1;
+      updated = advanceRevisionOnCompletion({
+        item: current,
+        completedDateIso: params.completedDateIso,
+        notes: params.notes,
+      });
+      await targetDb.revisionItems.put(updated);
+
+      const subj = getSubjectById(current.subjectId);
+      const res = await grantUniqueXpInTx(targetDb, {
+        sourceKey: `revision:${current.id}:cycle:${completedCycleNumber}`,
+        sourceType: "revision",
+        amount: REWARD_RULES.revisionCompleteXp,
+        label: `Revision Cycle ${completedCycleNumber} · ${subj.shortName}`,
+        detail: current.chapterTitle,
+      });
+      xpAwarded = res.amount;
+    }
+  );
+
+  return { item: updated, xpAwarded };
+}
+
+export async function rescheduleRevisionItem(
+  revisionId: string,
+  nextDueDate: string,
+  targetDb: StudyArcDatabase = db
+): Promise<RevisionItemRecord | undefined> {
+  return targetDb.transaction("rw", [targetDb.revisionItems], async () => {
+    const current = await targetDb.revisionItems.get(revisionId);
+    if (!current) return undefined;
+    const updated: RevisionItemRecord = {
+      ...current,
+      nextDueDate,
+      status: "scheduled",
+      updatedAt: new Date().toISOString(),
+    };
+    await targetDb.revisionItems.put(updated);
+    return updated;
+  });
+}
+
+export async function deleteRevisionItem(
+  revisionId: string,
+  targetDb: StudyArcDatabase = db
+): Promise<void> {
+  await targetDb.revisionItems.delete(revisionId);
+}
+
+// ============================================================
+// MODULE 6 — PRACTICE SCORE LOGGING (REAL DATA ONLY)
+// ============================================================
+
+export async function logChapterPractice(
+  input: {
+    chapterId: string;
+    correctCount: number;
+    totalCount: number;
+    notes?: string;
+  },
+  targetDb: StudyArcDatabase = db
+): Promise<PracticeLogRecord | undefined> {
+  const total = Math.max(1, Math.round(input.totalCount));
+  const correct = Math.max(0, Math.min(total, Math.round(input.correctCount)));
+  const accuracyPercent = Math.round((correct / total) * 100);
+
+  return targetDb.transaction(
+    "rw",
+    [targetDb.chapters, targetDb.practiceLogs],
+    async () => {
+      const chapter = await targetDb.chapters.get(input.chapterId);
+      if (!chapter) return undefined;
+      const record: PracticeLogRecord = {
+        id: `prac-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        subjectId: chapter.subjectId,
+        chapterId: chapter.id,
+        chapterTitle: chapter.title,
+        correctCount: correct,
+        totalCount: total,
+        accuracyPercent,
+        notes: input.notes?.trim() ?? "",
+        recordedAt: new Date().toISOString(),
+      };
+      await targetDb.practiceLogs.put(record);
+      return record;
+    }
+  );
 }
 
 export async function resetDatabaseToCleanPlaceholders(
@@ -685,13 +1457,29 @@ export async function resetDatabaseToCleanPlaceholders(
 
   await targetDb.transaction(
     "rw",
-    [targetDb.subjects, targetDb.chapters, targetDb.missions, targetDb.studySessions, targetDb.progress],
+    [
+      targetDb.subjects,
+      targetDb.chapters,
+      targetDb.missions,
+      targetDb.studySessions,
+      targetDb.progress,
+      targetDb.studyTasks,
+      targetDb.revisionItems,
+      targetDb.xpTransactions,
+      targetDb.practiceLogs,
+    ],
     async () => {
-      await targetDb.subjects.clear();
-      await targetDb.chapters.clear();
-      await targetDb.missions.clear();
-      await targetDb.studySessions.clear();
-      await targetDb.progress.clear();
+      await Promise.all([
+        targetDb.subjects.clear(),
+        targetDb.chapters.clear(),
+        targetDb.missions.clear(),
+        targetDb.studySessions.clear(),
+        targetDb.progress.clear(),
+        targetDb.studyTasks.clear(),
+        targetDb.revisionItems.clear(),
+        targetDb.xpTransactions.clear(),
+        targetDb.practiceLogs.clear(),
+      ]);
 
       await targetDb.subjects.bulkPut(SUBJECTS);
       await targetDb.chapters.bulkPut(placeholders);
@@ -705,19 +1493,33 @@ export async function exportBackupData(
   preferences: UserPreferences,
   targetDb: StudyArcDatabase = db
 ): Promise<StudyArcBackup> {
-  const [subjects, chapters, missions, studySessions, progressRec] = await Promise.all([
+  const [
+    subjects,
+    chapters,
+    missions,
+    studySessions,
+    progressRec,
+    studyTasks,
+    revisionItems,
+    xpTransactions,
+    practiceLogs,
+  ] = await Promise.all([
     targetDb.subjects.orderBy("order").toArray(),
     targetDb.chapters.toArray(),
     targetDb.missions.toArray(),
     targetDb.studySessions.toArray(),
     targetDb.progress.get("main"),
+    targetDb.studyTasks.toArray(),
+    targetDb.revisionItems.toArray(),
+    targetDb.xpTransactions.toArray(),
+    targetDb.practiceLogs.toArray(),
   ]);
 
   const reconciledSessions = reconcileStudySessions(chapters, studySessions);
 
   return {
     schema: "study-arc-backup",
-    version: 3,
+    version: 4,
     academicYear: ACADEMIC_YEAR,
     exportedAt: new Date().toISOString(),
     preferences,
@@ -727,6 +1529,10 @@ export async function exportBackupData(
       missions,
       studySessions: reconciledSessions,
       progress: progressRec ?? createEmptyProgressRecord(),
+      studyTasks,
+      revisionItems,
+      xpTransactions,
+      practiceLogs,
     },
   };
 }
@@ -744,7 +1550,7 @@ export function validateBackupPayload(
       error: "Invalid backup schema. Expected 'study-arc-backup'.",
     };
   }
-  if (typeof obj.version !== "number" || obj.version < 1 || obj.version > 3) {
+  if (typeof obj.version !== "number" || obj.version < 1 || obj.version > 4) {
     return {
       valid: false,
       error: "Unsupported backup version.",
@@ -853,6 +1659,98 @@ export function validateBackupPayload(
     }
   }
 
+  if (data.studyTasks !== undefined) {
+    if (!Array.isArray(data.studyTasks)) {
+      return { valid: false, error: "Backup studyTasks must be an array." };
+    }
+    for (const t of data.studyTasks) {
+      if (!t || typeof t !== "object") {
+        return { valid: false, error: "Invalid study task entry in backup." };
+      }
+      const task = t as Record<string, unknown>;
+      if (
+        typeof task.id !== "string" ||
+        typeof task.title !== "string" ||
+        !task.title.trim() ||
+        !isValidSubjectId(String(task.subjectId)) ||
+        !isValidIsoCalendarDate(task.plannedDate) ||
+        typeof task.plannedMinutes !== "number" ||
+        !Number.isFinite(task.plannedMinutes) ||
+        task.plannedMinutes < 5 ||
+        task.plannedMinutes > 240 ||
+        !VALID_TASK_PRIORITIES.includes(task.priority as TaskPriority) ||
+        (task.status !== "pending" && task.status !== "completed")
+      ) {
+        return { valid: false, error: "Backup contains an invalid study task." };
+      }
+    }
+  }
+
+  if (data.revisionItems !== undefined) {
+    if (!Array.isArray(data.revisionItems)) {
+      return { valid: false, error: "Backup revisionItems must be an array." };
+    }
+    for (const r of data.revisionItems) {
+      if (!r || typeof r !== "object") {
+        return { valid: false, error: "Invalid revision entry in backup." };
+      }
+      const rev = r as Record<string, unknown>;
+      if (
+        typeof rev.id !== "string" ||
+        !isValidSubjectId(String(rev.subjectId)) ||
+        typeof rev.chapterId !== "string" ||
+        typeof rev.nextDueDate !== "string" ||
+        !Array.isArray(rev.history)
+      ) {
+        return { valid: false, error: "Backup contains an invalid revision record." };
+      }
+    }
+  }
+
+  if (data.xpTransactions !== undefined) {
+    if (!Array.isArray(data.xpTransactions)) {
+      return { valid: false, error: "Backup xpTransactions must be an array." };
+    }
+    for (const tx of data.xpTransactions) {
+      if (!tx || typeof tx !== "object") {
+        return { valid: false, error: "Invalid XP transaction entry in backup." };
+      }
+      const rec = tx as Record<string, unknown>;
+      const isReversal = rec.sourceType === "study_task_reversal";
+      if (
+        typeof rec.id !== "string" ||
+        typeof rec.sourceKey !== "string" ||
+        typeof rec.amount !== "number" ||
+        !Number.isFinite(rec.amount) ||
+        (!isReversal && rec.amount < 0) ||
+        (isReversal && rec.amount > 0)
+      ) {
+        return { valid: false, error: "Backup contains an invalid XP transaction." };
+      }
+    }
+  }
+
+  if (data.practiceLogs !== undefined) {
+    if (!Array.isArray(data.practiceLogs)) {
+      return { valid: false, error: "Backup practiceLogs must be an array." };
+    }
+    for (const p of data.practiceLogs) {
+      if (!p || typeof p !== "object") {
+        return { valid: false, error: "Invalid practice log entry in backup." };
+      }
+      const rec = p as Record<string, unknown>;
+      if (
+        typeof rec.id !== "string" ||
+        !isValidSubjectId(String(rec.subjectId)) ||
+        typeof rec.chapterId !== "string" ||
+        typeof rec.totalCount !== "number" ||
+        rec.totalCount <= 0
+      ) {
+        return { valid: false, error: "Backup contains an invalid practice log." };
+      }
+    }
+  }
+
   const prog = data.progress as Record<string, unknown>;
   if (typeof prog.xp !== "number" || prog.xp < 0 || typeof prog.streakDays !== "number" || prog.streakDays < 0) {
     return { valid: false, error: "Backup progress contains invalid XP or streak values." };
@@ -880,30 +1778,105 @@ export async function importBackupData(
     status: deriveStatusFromPercent(ch.progressPercent),
   }));
 
+  const chaptersById = new Map(normalizedChapters.map((c) => [c.id, c]));
+
   const reconciledSessions = reconcileStudySessions(
     normalizedChapters,
     backup.data.studySessions
   );
 
+  const reconciledTasks: StudyTaskRecord[] = (backup.data.studyTasks ?? []).map((t) => {
+    const ch = chaptersById.get(t.chapterId);
+    const linked = Boolean(ch && ch.subjectId === t.subjectId);
+    return {
+      ...t,
+      chapterId: linked && ch ? ch.id : UNAVAILABLE_CHAPTER_ID,
+      chapterTitle: linked && ch ? ch.title : t.chapterTitle,
+      chapterReferenceStatus: linked ? "linked" : "unavailable",
+    };
+  });
+
+  const reconciledRevisions: RevisionItemRecord[] = (backup.data.revisionItems ?? []).map((r) => {
+    const ch = chaptersById.get(r.chapterId);
+    const linked = Boolean(ch && ch.subjectId === r.subjectId);
+    return {
+      ...r,
+      chapterId: linked && ch ? ch.id : UNAVAILABLE_CHAPTER_ID,
+      chapterTitle: linked && ch ? ch.title : r.chapterTitle,
+      chapterReferenceStatus: linked ? "linked" : "unavailable",
+    };
+  });
+
+  const importedPracticeLogs: PracticeLogRecord[] = backup.data.practiceLogs ?? [];
+
+  const streakComputed = calculateStudyStreak({
+    sessions: reconciledSessions,
+    minDailyMinutes: backup.preferences?.streakMinMinutes ?? 25,
+    previousLongestStreak:
+      backup.data.progress.longestStreakDays ?? backup.data.progress.streakDays,
+  });
+
   const normalizedProgress: ProgressRecord = {
     ...backup.data.progress,
     id: "main",
-    schemaVersion: 3,
+    schemaVersion: 4,
+    streakDays:
+      reconciledSessions.length > 0
+        ? streakComputed.currentStreak
+        : backup.data.progress.streakDays,
+    longestStreakDays: Math.max(
+      backup.data.progress.longestStreakDays ?? 0,
+      streakComputed.longestStreak,
+      backup.data.progress.streakDays
+    ),
     activities: Array.isArray(backup.data.progress.activities)
       ? backup.data.progress.activities
       : [],
     updatedAt: new Date().toISOString(),
   };
 
+  const importedXpTransactions: XpTransactionRecord[] =
+    backup.data.xpTransactions && backup.data.xpTransactions.length > 0
+      ? backup.data.xpTransactions
+      : normalizedProgress.xp > 0
+        ? [
+            {
+              id: "tx-imported-baseline",
+              sourceKey: "legacy:imported_baseline",
+              sourceType: "legacy_baseline",
+              amount: normalizedProgress.xp,
+              label: "Imported Study Balance",
+              detail: "Restored from backup",
+              createdAt: new Date().toISOString(),
+            },
+          ]
+        : [];
+
   await targetDb.transaction(
     "rw",
-    [targetDb.subjects, targetDb.chapters, targetDb.missions, targetDb.studySessions, targetDb.progress],
+    [
+      targetDb.subjects,
+      targetDb.chapters,
+      targetDb.missions,
+      targetDb.studySessions,
+      targetDb.progress,
+      targetDb.studyTasks,
+      targetDb.revisionItems,
+      targetDb.xpTransactions,
+      targetDb.practiceLogs,
+    ],
     async () => {
-      await targetDb.subjects.clear();
-      await targetDb.chapters.clear();
-      await targetDb.missions.clear();
-      await targetDb.studySessions.clear();
-      await targetDb.progress.clear();
+      await Promise.all([
+        targetDb.subjects.clear(),
+        targetDb.chapters.clear(),
+        targetDb.missions.clear(),
+        targetDb.studySessions.clear(),
+        targetDb.progress.clear(),
+        targetDb.studyTasks.clear(),
+        targetDb.revisionItems.clear(),
+        targetDb.xpTransactions.clear(),
+        targetDb.practiceLogs.clear(),
+      ]);
 
       await targetDb.subjects.bulkPut(normalizedSubjects);
       if (normalizedChapters.length > 0) {
@@ -915,6 +1888,18 @@ export async function importBackupData(
       if (reconciledSessions.length > 0) {
         await targetDb.studySessions.bulkPut(reconciledSessions);
       }
+      if (reconciledTasks.length > 0) {
+        await targetDb.studyTasks.bulkPut(reconciledTasks);
+      }
+      if (reconciledRevisions.length > 0) {
+        await targetDb.revisionItems.bulkPut(reconciledRevisions);
+      }
+      if (importedXpTransactions.length > 0) {
+        await targetDb.xpTransactions.bulkPut(importedXpTransactions);
+      }
+      if (importedPracticeLogs.length > 0) {
+        await targetDb.practiceLogs.bulkPut(importedPracticeLogs);
+      }
       await targetDb.progress.put(normalizedProgress);
     }
   );
@@ -924,6 +1909,10 @@ export async function importBackupData(
       backup.preferences?.dailyGoalMinutes > 0
         ? backup.preferences.dailyGoalMinutes
         : 120,
+    streakMinMinutes:
+      backup.preferences?.streakMinMinutes && backup.preferences.streakMinMinutes > 0
+        ? backup.preferences.streakMinMinutes
+        : 25,
     boardExamDate: backup.preferences?.boardExamDate || loadPreferences().boardExamDate,
     darkMode: Boolean(backup.preferences?.darkMode),
   };

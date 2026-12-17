@@ -17,6 +17,9 @@ import type {
   ChapterRecord,
   ChapterStatus,
   MissionRecord,
+  PracticeLogRecord,
+  RevisionItemRecord,
+  StudySessionLog,
   SubjectId,
   SubjectRecord,
 } from "../types";
@@ -28,11 +31,15 @@ import {
 } from "../db/studyArcDb";
 import { getSubjectProgressStats } from "../utils/gamification";
 import { getSubjectVisualTheme } from "../utils/subjectTheme";
+import { WeakChaptersPanel } from "./WeakChaptersPanel";
 
 interface SyllabusViewProps {
   subjects: SubjectRecord[];
   chapters: ChapterRecord[];
   missions: MissionRecord[];
+  sessions: StudySessionLog[];
+  revisions: RevisionItemRecord[];
+  practiceLogs: PracticeLogRecord[];
   selectedSubject: SubjectId | "all";
   onSelectSubject: (subject: SubjectId | "all") => void;
   onStartFocusOnChapter: (chapter: ChapterRecord) => void;
@@ -76,6 +83,9 @@ export const SyllabusView: React.FC<SyllabusViewProps> = ({
   subjects,
   chapters,
   missions,
+  sessions,
+  revisions,
+  practiceLogs,
   selectedSubject,
   onSelectSubject,
   onStartFocusOnChapter,
@@ -667,6 +677,16 @@ export const SyllabusView: React.FC<SyllabusViewProps> = ({
           })}
         </div>
       )}
+
+      {/* Weak Chapter Performance & Practice Score Logger */}
+      <WeakChaptersPanel
+        subjects={subjects}
+        chapters={subjectScopedChapters}
+        sessions={sessions}
+        revisions={revisions}
+        practiceLogs={practiceLogs}
+        onStartFocusOnChapter={onStartFocusOnChapter}
+      />
 
       {/* Add Chapter Modal Dialog */}
       {showAddForm ? (
