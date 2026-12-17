@@ -6,7 +6,13 @@ export type SubjectId =
   | "english"
   | "physical_education";
 
-export type MilestoneKey = "concepts" | "ncert" | "pyqs";
+export type ChapterStatus =
+  | "Not Started"
+  | "Learning"
+  | "Practised"
+  | "Mastered";
+
+export type MissionKey = "concepts" | "ncert" | "pyqs";
 
 export interface ChapterMilestones {
   concepts: boolean;
@@ -14,33 +20,56 @@ export interface ChapterMilestones {
   pyqs: boolean;
 }
 
-export interface ChapterDef {
-  id: string;
-  subjectId: SubjectId;
-  unit: string;
-  title: string;
-  marksWeight: number;
-  keyTopics: string[];
-}
-
-export interface SubjectDef {
+export interface SubjectRecord {
   id: SubjectId;
   code: string;
   name: string;
   shortName: string;
+  academicYear: string;
   theoryMarks: number;
   practicalMarks: number;
+  order: number;
   accentHex: string;
   accentTextClass: string;
   accentBgClass: string;
   accentStrokeClass: string;
 }
 
+export interface ChapterRecord {
+  id: string;
+  subjectId: SubjectId;
+  unit: string;
+  title: string;
+  status: ChapterStatus;
+  progressPercent: number;
+  notes: string;
+  marksWeight: number;
+  keyTopics: string[];
+  isPlaceholder: boolean;
+  academicYear: string;
+  order: number;
+  updatedAt: string;
+}
+
+export interface MissionRecord {
+  id: string;
+  chapterId: string;
+  subjectId: SubjectId;
+  key: MissionKey;
+  title: string;
+  xp: number;
+  completed: boolean;
+  completedAt: string | null;
+}
+
+export type ChapterReferenceStatus = "linked" | "unavailable";
+
 export interface StudySessionLog {
   id: string;
   subjectId: SubjectId;
   chapterId: string;
   chapterTitle: string;
+  chapterReferenceStatus?: ChapterReferenceStatus;
   minutes: number;
   xpEarned: number;
   notes: string;
@@ -55,6 +84,22 @@ export interface ActivityItem {
   timestamp: string;
 }
 
+export interface ProgressRecord {
+  id: "main";
+  xp: number;
+  streakDays: number;
+  lastStudyDate: string | null;
+  schemaVersion: number;
+  activities: ActivityItem[];
+  updatedAt: string;
+}
+
+export interface UserPreferences {
+  dailyGoalMinutes: number;
+  boardExamDate: string;
+  darkMode: boolean;
+}
+
 export interface QuizQuestion {
   question: string;
   options: string[];
@@ -65,15 +110,17 @@ export interface QuizQuestion {
 
 export type ActiveTab = "overview" | "syllabus" | "focus" | "ai-lab";
 
-export interface StudyArcState {
-  xp: number;
-  streakDays: number;
-  lastStudyDate: string | null;
-  dailyGoalMinutes: number;
-  boardExamDate: string;
-  darkMode: boolean;
-  isDemoSeeded: boolean;
-  progress: Record<string, ChapterMilestones>;
-  sessions: StudySessionLog[];
-  activities: ActivityItem[];
+export interface StudyArcBackup {
+  schema: "study-arc-backup";
+  version: number;
+  academicYear: string;
+  exportedAt: string;
+  preferences: UserPreferences;
+  data: {
+    subjects: SubjectRecord[];
+    chapters: ChapterRecord[];
+    missions: MissionRecord[];
+    studySessions: StudySessionLog[];
+    progress: ProgressRecord;
+  };
 }

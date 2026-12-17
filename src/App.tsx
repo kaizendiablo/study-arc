@@ -1,193 +1,129 @@
 import React, { useCallback, useEffect, useState } from "react";
+import { useLiveQuery } from "dexie-react-hooks";
 import {
   BookOpen,
   Clock,
   LayoutDashboard,
+  Loader2,
   Moon,
   Play,
-  Sparkles,
   Sun,
 } from "lucide-react";
-import { CHAPTERS, SUBJECTS, getSubjectById } from "./data/curriculum";
+import { ACADEMIC_YEAR, SUBJECTS } from "./data/curriculum";
 import type {
   ActiveTab,
-  ChapterDef,
-  MilestoneKey,
-  StudyArcState,
+  ChapterRecord,
+  ProgressRecord,
   SubjectId,
+  UserPreferences,
 } from "./types";
 import {
-  MILESTONE_LABELS,
-  MILESTONE_XP,
-  STORAGE_KEY,
-  createEmptyState,
-  getInitialState,
-  getOverallReadiness,
+  db,
+  initializeStudyDatabase,
+  logStudySession,
+} from "./db/studyArcDb";
+import {
+  getOverallReadinessFromChapters,
   getRankForXp,
-  getSubjectStats,
-  updateStreakState,
+  getSubjectProgressStats,
+  loadPreferences,
+  savePreferences,
+  updateStreakFromProgress,
 } from "./utils/gamification";
 import { OverviewView } from "./components/OverviewView";
 import { SyllabusView } from "./components/SyllabusView";
 import { FocusTimerView } from "./components/FocusTimerView";
-import { AiLabView } from "./components/AiLabView";
+
+const EMPTY_PROGRESS: ProgressRecord = {
+  id: "main",
+  xp: 0,
+  streakDays: 0,
+  lastStudyDate: null,
+  schemaVersion: 3,
+  activities: [],
+  updatedAt: "",
+};
 
 export function App() {
-  const [state, setState] = useState<StudyArcState>(() => getInitialState());
+  const [preferences, setPreferences] = useState<UserPreferences>(() =>
+    loadPreferences()
+  );
+  const [dbReady, setDbReady] = useState(false);
+  const [dbError, setDbError] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<ActiveTab>("overview");
   const [syllabusSubject, setSyllabusSubject] = useState<SubjectId | "all">("all");
-  const [targetChapter, setTargetChapter] = useState<ChapterDef>(CHAPTERS[0]);
+  const [targetChapter, setTargetChapter] = useState<ChapterRecord | null>(null);
 
   useEffect(() => {
-    try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
-    } catch {
-      // Ignore storage quota errors
-    }
-  }, [state]);
+    initializeStudyDatabase()
+      .then(() => setDbReady(true))
+      .catch((err) => {
+        setDbError(
+          err instanceof Error
+            ? err.message
+            : "Failed to open local IndexedDB database."
+        );
+      });
+  }, []);
+
+  useEffect(() => {
+    savePreferences(preferences);
+  }, [preferences]);
 
   useEffect(() => {
     const root = document.documentElement;
-    if (state.darkMode) {
+    if (preferences.darkMode) {
       root.classList.add("dark");
     } else {
       root.classList.remove("dark");
     }
-  }, [state.darkMode]);
+  }, [preferences.darkMode]);
 
-  const handleToggleMilestone = useCallback(
-    (chapter: ChapterDef, key: MilestoneKey) => {
-      setState((prev) => {
-        const current = prev.progress[chapter.id] ?? {
-          concepts: false,
-          ncert: false,
-          pyqs: false,
-        };
-        const nextChecked = !current[key];
-        const xpDelta = nextChecked ? MILESTONE_XP[key] : -MILESTONE_XP[key];
-        const nextXp = Math.max(0, prev.xp + xpDelta);
-        const subj = getSubjectById(chapter.subjectId);
-        const streak = nextChecked
-          ? updateStreakState(prev)
-          : { streakDays: prev.streakDays, lastStudyDate: prev.lastStudyDate };
-
-        const nextActivities = nextChecked
-          ? [
-              {
-                id: `act-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-                label: `${subj.shortName} · ${MILESTONE_LABELS[key]}`,
-                detail: chapter.title,
-                xp: MILESTONE_XP[key],
-                timestamp: new Date().toISOString(),
-              },
-              ...prev.activities,
-            ].slice(0, 25)
-          : prev.activities;
-
-        return {
-          ...prev,
-          xp: nextXp,
-          streakDays: streak.streakDays,
-          lastStudyDate: streak.lastStudyDate,
-          progress: {
-            ...prev.progress,
-            [chapter.id]: {
-              ...current,
-              [key]: nextChecked,
-            },
-          },
-          activities: nextActivities,
-        };
-      });
-    },
-    []
-  );
+  const subjects =
+    useLiveQuery(() => db.subjects.orderBy("order").toArray(), [], SUBJECTS) ??
+    SUBJECTS;
+  const chapters =
+    useLiveQuery(() => db.chapters.toArray(), [], []) ?? [];
+  const missions =
+    useLiveQuery(() => db.missions.toArray(), [], []) ?? [];
+  const sessions =
+    useLiveQuery(
+      () => db.studySessions.orderBy("completedAt").reverse().toArray(),
+      [],
+      []
+    ) ?? [];
+  const progress =
+    useLiveQuery(() => db.progress.get("main"), [], EMPTY_PROGRESS) ??
+    EMPTY_PROGRESS;
 
   const handleLogSession = useCallback(
-    (payload: {
+    async (payload: {
       subjectId: SubjectId;
       chapterId: string;
       chapterTitle: string;
       minutes: number;
       notes: string;
     }) => {
-      const earnedXp = Math.max(10, payload.minutes * 2);
-      setState((prev) => {
-        const streak = updateStreakState(prev);
-        const subj = getSubjectById(payload.subjectId);
-        return {
-          ...prev,
-          xp: prev.xp + earnedXp,
-          streakDays: streak.streakDays,
-          lastStudyDate: streak.lastStudyDate,
-          sessions: [
-            {
-              id: `sess-${Date.now()}`,
-              subjectId: payload.subjectId,
-              chapterId: payload.chapterId,
-              chapterTitle: payload.chapterTitle,
-              minutes: payload.minutes,
-              xpEarned: earnedXp,
-              notes: payload.notes,
-              completedAt: new Date().toISOString(),
-            },
-            ...prev.sessions,
-          ].slice(0, 50),
-          activities: [
-            {
-              id: `act-${Date.now()}`,
-              label: `Focus Block · ${subj.shortName}`,
-              detail: `${payload.minutes}m · ${payload.chapterTitle}`,
-              xp: earnedXp,
-              timestamp: new Date().toISOString(),
-            },
-            ...prev.activities,
-          ].slice(0, 25),
-        };
-      });
+      await logStudySession(payload);
     },
     []
   );
 
-  const handleAwardQuizXp = useCallback((xp: number, detail: string) => {
-    setState((prev) => {
-      const streak = updateStreakState(prev);
-      return {
-        ...prev,
-        xp: prev.xp + xp,
-        streakDays: streak.streakDays,
-        lastStudyDate: streak.lastStudyDate,
-        activities: [
-          {
-            id: `act-quiz-${Date.now()}`,
-            label: "AI Board Quiz Completed",
-            detail,
-            xp,
-            timestamp: new Date().toISOString(),
-          },
-          ...prev.activities,
-        ].slice(0, 25),
-      };
-    });
-  }, []);
+  // Kept for backwards compatibility if progress activity needs direct recording
+  void updateStreakFromProgress;
 
   const handleSelectSubject = (subjId: SubjectId) => {
     setSyllabusSubject(subjId);
     setActiveTab("syllabus");
   };
 
-  const handleStartFocusOnChapter = (chapter: ChapterDef) => {
+  const handleStartFocusOnChapter = (chapter: ChapterRecord) => {
     setTargetChapter(chapter);
     setActiveTab("focus");
   };
 
-  const handleAskAiOnChapter = (chapter: ChapterDef) => {
-    setTargetChapter(chapter);
-    setActiveTab("ai-lab");
-  };
-
-  const rank = getRankForXp(state.xp);
-  const readiness = getOverallReadiness(state.progress);
+  const rank = getRankForXp(progress.xp);
+  const readiness = getOverallReadinessFromChapters(subjects, chapters);
 
   const navItems: Array<{
     id: ActiveTab;
@@ -197,7 +133,6 @@ export function App() {
     { id: "overview", label: "Overview", icon: LayoutDashboard },
     { id: "syllabus", label: "Syllabus", icon: BookOpen },
     { id: "focus", label: "Focus Timer", icon: Clock },
-    { id: "ai-lab", label: "AI Tutor & Quiz", icon: Sparkles },
   ];
 
   const activeTabTitle =
@@ -241,11 +176,11 @@ export function App() {
 
         <div className="px-4 pt-4 pb-2 border-t border-slate-200 dark:border-slate-800 mt-2">
           <p className="text-xs font-medium text-slate-500 dark:text-slate-400 px-1 mb-2">
-            Class 12 Subjects
+            {ACADEMIC_YEAR}
           </p>
           <div className="space-y-1">
-            {SUBJECTS.map((subj) => {
-              const stats = getSubjectStats(subj.id, state.progress);
+            {subjects.map((subj) => {
+              const stats = getSubjectProgressStats(subj.id, chapters);
               return (
                 <button
                   key={subj.id}
@@ -269,19 +204,21 @@ export function App() {
               {rank.title}
             </div>
             <div className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
-              {state.xp} XP · {readiness}% Arc
+              {progress.xp} XP · {readiness}% Arc
             </div>
           </div>
 
           <button
             type="button"
             onClick={() =>
-              setState((prev) => ({ ...prev, darkMode: !prev.darkMode }))
+              setPreferences((prev) => ({ ...prev, darkMode: !prev.darkMode }))
             }
-            aria-label={state.darkMode ? "Switch to light mode" : "Switch to dark mode"}
+            aria-label={
+              preferences.darkMode ? "Switch to light mode" : "Switch to dark mode"
+            }
             className="p-2 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors shrink-0"
           >
-            {state.darkMode ? (
+            {preferences.darkMode ? (
               <Sun className="w-4 h-4" />
             ) : (
               <Moon className="w-4 h-4" />
@@ -300,23 +237,23 @@ export function App() {
             </span>
             <span className="lg:hidden text-slate-300 dark:text-slate-700">/</span>
             <span className="text-sm text-slate-500 dark:text-slate-400 whitespace-nowrap truncate">
-              CBSE Class 12 <span aria-hidden="true">·</span> {activeTabTitle}
+              {ACADEMIC_YEAR} <span aria-hidden="true">·</span> {activeTabTitle}
             </span>
           </div>
 
           <div className="flex items-center gap-3 shrink-0">
             <span className="hidden sm:inline font-mono tabular-nums text-xs text-slate-600 dark:text-slate-300 whitespace-nowrap">
-              {state.xp} XP · {state.streakDays}d streak
+              {progress.xp} XP · {progress.streakDays}d streak
             </span>
             <button
               type="button"
               onClick={() =>
-                setState((prev) => ({ ...prev, darkMode: !prev.darkMode }))
+                setPreferences((prev) => ({ ...prev, darkMode: !prev.darkMode }))
               }
               aria-label="Toggle theme"
               className="lg:hidden p-2 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300"
             >
-              {state.darkMode ? (
+              {preferences.darkMode ? (
                 <Sun className="w-4 h-4" />
               ) : (
                 <Moon className="w-4 h-4" />
@@ -356,49 +293,58 @@ export function App() {
 
         {/* Viewport Content */}
         <main className="flex-1 p-4 sm:p-8 max-w-7xl w-full mx-auto">
-          {activeTab === "overview" ? (
-            <OverviewView
-              state={state}
-              onSelectSubject={handleSelectSubject}
-              onStartFocusOnChapter={handleStartFocusOnChapter}
-              onAskAiOnChapter={handleAskAiOnChapter}
-              onUpdateExamDate={(boardExamDate) =>
-                setState((prev) => ({ ...prev, boardExamDate }))
-              }
-              onUpdateDailyGoal={(dailyGoalMinutes) =>
-                setState((prev) => ({ ...prev, dailyGoalMinutes }))
-              }
-              onClearDemoProgress={() =>
-                setState((prev) => createEmptyState(prev.darkMode))
-              }
-            />
-          ) : null}
+          {dbError ? (
+            <div className="bg-rose-50 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-800 rounded-xl p-6 text-sm text-rose-800 dark:text-rose-200">
+              Local database error: {dbError}
+            </div>
+          ) : !dbReady ? (
+            <div className="py-16 flex flex-col items-center justify-center gap-2 text-sm text-slate-500 dark:text-slate-400">
+              <Loader2 className="w-5 h-5 animate-spin text-teal-600" />
+              <span>Opening local study database...</span>
+            </div>
+          ) : (
+            <>
+              {activeTab === "overview" ? (
+                <OverviewView
+                  subjects={subjects}
+                  chapters={chapters}
+                  sessions={sessions}
+                  progress={progress}
+                  preferences={preferences}
+                  onSelectSubject={handleSelectSubject}
+                  onStartFocusOnChapter={handleStartFocusOnChapter}
+                  onUpdateExamDate={(boardExamDate) =>
+                    setPreferences((prev) => ({ ...prev, boardExamDate }))
+                  }
+                  onUpdateDailyGoal={(dailyGoalMinutes) =>
+                    setPreferences((prev) => ({ ...prev, dailyGoalMinutes }))
+                  }
+                  onPreferencesRestored={(restored) => setPreferences(restored)}
+                />
+              ) : null}
 
-          {activeTab === "syllabus" ? (
-            <SyllabusView
-              selectedSubject={syllabusSubject}
-              onSelectSubject={setSyllabusSubject}
-              progress={state.progress}
-              onToggleMilestone={handleToggleMilestone}
-              onStartFocusOnChapter={handleStartFocusOnChapter}
-              onAskAiOnChapter={handleAskAiOnChapter}
-            />
-          ) : null}
+              {activeTab === "syllabus" ? (
+                <SyllabusView
+                  subjects={subjects}
+                  chapters={chapters}
+                  missions={missions}
+                  selectedSubject={syllabusSubject}
+                  onSelectSubject={setSyllabusSubject}
+                  onStartFocusOnChapter={handleStartFocusOnChapter}
+                />
+              ) : null}
 
-          {activeTab === "focus" ? (
-            <FocusTimerView
-              initialChapter={targetChapter}
-              sessions={state.sessions}
-              onLogSession={handleLogSession}
-            />
-          ) : null}
-
-          {activeTab === "ai-lab" ? (
-            <AiLabView
-              initialChapter={targetChapter}
-              onAwardQuizXp={handleAwardQuizXp}
-            />
-          ) : null}
+              {activeTab === "focus" ? (
+                <FocusTimerView
+                  subjects={subjects}
+                  chapters={chapters}
+                  initialChapter={targetChapter}
+                  sessions={sessions}
+                  onLogSession={handleLogSession}
+                />
+              ) : null}
+            </>
+          )}
         </main>
       </div>
     </div>

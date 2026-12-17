@@ -1,10 +1,12 @@
 import React, { useEffect, useMemo, useState } from "react";
 import { AlertCircle, CheckCircle2, Loader2, Send, Sparkles, XCircle } from "lucide-react";
-import { CHAPTERS, SUBJECTS, getSubjectById } from "../data/curriculum";
-import type { ChapterDef, QuizQuestion, SubjectId } from "../types";
+import { getSubjectById } from "../data/curriculum";
+import type { ChapterRecord, QuizQuestion, SubjectId, SubjectRecord } from "../types";
 
 interface AiLabViewProps {
-  initialChapter: ChapterDef;
+  subjects: SubjectRecord[];
+  chapters: ChapterRecord[];
+  initialChapter: ChapterRecord | null;
   onAwardQuizXp: (xp: number, detail: string) => void;
 }
 
@@ -22,15 +24,18 @@ const SAMPLE_PROMPTS: Record<SubjectId, string> = {
 };
 
 export const AiLabView: React.FC<AiLabViewProps> = ({
+  subjects,
+  chapters,
   initialChapter,
   onAwardQuizXp,
 }) => {
+  const fallback = initialChapter ?? chapters[0];
   const [labMode, setLabMode] = useState<LabMode>("tutor");
   const [selectedSubject, setSelectedSubject] = useState<SubjectId>(
-    initialChapter.subjectId
+    fallback?.subjectId ?? "physics"
   );
   const [selectedChapterId, setSelectedChapterId] = useState<string>(
-    initialChapter.id
+    fallback?.id ?? ""
   );
 
   // Tutor state
@@ -51,28 +56,33 @@ export const AiLabView: React.FC<AiLabViewProps> = ({
   const [quizSubmitted, setQuizSubmitted] = useState<boolean>(false);
 
   useEffect(() => {
-    setSelectedSubject(initialChapter.subjectId);
-    setSelectedChapterId(initialChapter.id);
+    if (initialChapter) {
+      setSelectedSubject(initialChapter.subjectId);
+      setSelectedChapterId(initialChapter.id);
+    }
   }, [initialChapter]);
 
   const subjectChapters = useMemo(
-    () => CHAPTERS.filter((c) => c.subjectId === selectedSubject),
-    [selectedSubject]
+    () => chapters.filter((c) => c.subjectId === selectedSubject),
+    [chapters, selectedSubject]
   );
 
   const activeChapter = useMemo(
     () =>
       subjectChapters.find((c) => c.id === selectedChapterId) ??
       subjectChapters[0] ??
-      CHAPTERS[0],
-    [subjectChapters, selectedChapterId]
+      chapters[0],
+    [subjectChapters, selectedChapterId, chapters]
   );
 
-  const activeSubject = getSubjectById(activeChapter.subjectId);
+  const activeSubject = getSubjectById(
+    activeChapter?.subjectId ?? selectedSubject,
+    subjects
+  );
 
   const handleSubjectChange = (subjId: SubjectId) => {
     setSelectedSubject(subjId);
-    const first = CHAPTERS.find((c) => c.subjectId === subjId);
+    const first = chapters.find((c) => c.subjectId === subjId);
     if (first) setSelectedChapterId(first.id);
   };
 
@@ -211,7 +221,7 @@ export const AiLabView: React.FC<AiLabViewProps> = ({
               onChange={(e) => handleSubjectChange(e.target.value as SubjectId)}
               className="w-full px-3 py-2 text-sm bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg text-slate-900 dark:text-slate-100 focus:outline-none focus:border-teal-600"
             >
-              {SUBJECTS.map((s) => (
+              {subjects.map((s) => (
                 <option key={s.id} value={s.id}>
                   {s.name} ({s.code})
                 </option>
@@ -223,7 +233,7 @@ export const AiLabView: React.FC<AiLabViewProps> = ({
               Chapter Context
             </label>
             <select
-              value={activeChapter.id}
+              value={activeChapter?.id ?? ""}
               onChange={(e) => setSelectedChapterId(e.target.value)}
               className="w-full px-3 py-2 text-sm bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg text-slate-900 dark:text-slate-100 focus:outline-none focus:border-teal-600"
             >
@@ -288,7 +298,7 @@ export const AiLabView: React.FC<AiLabViewProps> = ({
                 rows={5}
                 value={questionInput}
                 onChange={(e) => setQuestionInput(e.target.value)}
-                placeholder={`Ask anything about ${activeChapter.title}...`}
+                placeholder={`Ask anything about ${activeChapter?.title ?? activeSubject.name}...`}
                 className="w-full px-3 py-2.5 text-sm bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:border-teal-600"
               />
             </div>
@@ -315,7 +325,7 @@ export const AiLabView: React.FC<AiLabViewProps> = ({
           <section className="lg:col-span-7 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 min-h-[320px]">
             <div className="flex items-center justify-between pb-3 border-b border-slate-200 dark:border-slate-800">
               <span className="text-xs font-medium text-slate-500 dark:text-slate-400">
-                {activeSubject.name} · {activeChapter.title}
+                {activeSubject.name} · {activeChapter?.title ?? "General"}
               </span>
             </div>
 

@@ -1,11 +1,18 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { CheckCircle2, Pause, Play, RotateCcw } from "lucide-react";
-import { CHAPTERS, SUBJECTS, getSubjectById } from "../data/curriculum";
-import type { ChapterDef, StudySessionLog, SubjectId } from "../types";
+import { getSubjectById } from "../data/curriculum";
+import type {
+  ChapterRecord,
+  StudySessionLog,
+  SubjectId,
+  SubjectRecord,
+} from "../types";
 import { ArcGauge } from "./ArcGauge";
 
 interface FocusTimerViewProps {
-  initialChapter: ChapterDef;
+  subjects: SubjectRecord[];
+  chapters: ChapterRecord[];
+  initialChapter: ChapterRecord | null;
   sessions: StudySessionLog[];
   onLogSession: (payload: {
     subjectId: SubjectId;
@@ -13,7 +20,7 @@ interface FocusTimerViewProps {
     chapterTitle: string;
     minutes: number;
     notes: string;
-  }) => void;
+  }) => Promise<void> | void;
 }
 
 const PRESETS = [
@@ -23,15 +30,18 @@ const PRESETS = [
 ] as const;
 
 export const FocusTimerView: React.FC<FocusTimerViewProps> = ({
+  subjects,
+  chapters,
   initialChapter,
   sessions,
   onLogSession,
 }) => {
+  const fallbackChapter = initialChapter ?? chapters[0];
   const [selectedSubject, setSelectedSubject] = useState<SubjectId>(
-    initialChapter.subjectId
+    fallbackChapter?.subjectId ?? "physics"
   );
   const [selectedChapterId, setSelectedChapterId] = useState<string>(
-    initialChapter.id
+    fallbackChapter?.id ?? ""
   );
   const [presetMinutes, setPresetMinutes] = useState<number>(25);
   const [secondsLeft, setSecondsLeft] = useState<number>(25 * 60);
@@ -45,21 +55,23 @@ export const FocusTimerView: React.FC<FocusTimerViewProps> = ({
   }, [notes]);
 
   useEffect(() => {
-    setSelectedSubject(initialChapter.subjectId);
-    setSelectedChapterId(initialChapter.id);
+    if (initialChapter) {
+      setSelectedSubject(initialChapter.subjectId);
+      setSelectedChapterId(initialChapter.id);
+    }
   }, [initialChapter]);
 
   const subjectChapters = useMemo(
-    () => CHAPTERS.filter((c) => c.subjectId === selectedSubject),
-    [selectedSubject]
+    () => chapters.filter((c) => c.subjectId === selectedSubject),
+    [chapters, selectedSubject]
   );
 
   const activeChapter = useMemo(
     () =>
       subjectChapters.find((c) => c.id === selectedChapterId) ??
       subjectChapters[0] ??
-      CHAPTERS[0],
-    [subjectChapters, selectedChapterId]
+      chapters[0],
+    [subjectChapters, selectedChapterId, chapters]
   );
 
   useEffect(() => {
@@ -71,12 +83,12 @@ export const FocusTimerView: React.FC<FocusTimerViewProps> = ({
   }, [isRunning]);
 
   useEffect(() => {
-    if (!isRunning || secondsLeft !== 0) return;
+    if (!isRunning || secondsLeft !== 0 || !activeChapter) return;
     setIsRunning(false);
     setSecondsLeft(presetMinutes * 60);
     const sessionNotes =
       notesRef.current.trim() || "Completed timed focus block.";
-    onLogSession({
+    void onLogSession({
       subjectId: activeChapter.subjectId,
       chapterId: activeChapter.id,
       chapterTitle: activeChapter.title,
@@ -98,17 +110,18 @@ export const FocusTimerView: React.FC<FocusTimerViewProps> = ({
 
   const handleSubjectChange = (subjId: SubjectId) => {
     setSelectedSubject(subjId);
-    const first = CHAPTERS.find((c) => c.subjectId === subjId);
+    const first = chapters.find((c) => c.subjectId === subjId);
     if (first) setSelectedChapterId(first.id);
   };
 
   const handleCompleteNow = () => {
+    if (!activeChapter) return;
     const elapsedSeconds = presetMinutes * 60 - secondsLeft;
     const loggedMinutes =
       elapsedSeconds >= 60 ? Math.round(elapsedSeconds / 60) : presetMinutes;
     setIsRunning(false);
     setSecondsLeft(presetMinutes * 60);
-    onLogSession({
+    void onLogSession({
       subjectId: activeChapter.subjectId,
       chapterId: activeChapter.id,
       chapterTitle: activeChapter.title,
@@ -125,7 +138,10 @@ export const FocusTimerView: React.FC<FocusTimerViewProps> = ({
   const elapsedPct = Math.round(((totalSeconds - secondsLeft) / totalSeconds) * 100);
   const mins = String(Math.floor(secondsLeft / 60)).padStart(2, "0");
   const secs = String(secondsLeft % 60).padStart(2, "0");
-  const activeSubjectDef = getSubjectById(activeChapter.subjectId);
+  const activeSubjectDef = getSubjectById(
+    activeChapter?.subjectId ?? selectedSubject,
+    subjects
+  );
 
   return (
     <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
@@ -137,7 +153,7 @@ export const FocusTimerView: React.FC<FocusTimerViewProps> = ({
               Deep Study Timer
             </h2>
             <p className="text-xs text-slate-500 dark:text-slate-400">
-              Earn 2 XP per minute of focused CBSE preparation
+              Earn 2 XP per minute saved to IndexedDB
             </p>
           </div>
           <span className="font-mono tabular-nums text-xs font-semibold text-teal-700 dark:text-teal-400">
@@ -183,7 +199,7 @@ export const FocusTimerView: React.FC<FocusTimerViewProps> = ({
               onChange={(e) => handleSubjectChange(e.target.value as SubjectId)}
               className="w-full px-3 py-2 text-sm bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg text-slate-900 dark:text-slate-100 focus:outline-none focus:border-teal-600"
             >
-              {SUBJECTS.map((s) => (
+              {subjects.map((s) => (
                 <option key={s.id} value={s.id}>
                   {s.name} ({s.code})
                 </option>
@@ -196,15 +212,19 @@ export const FocusTimerView: React.FC<FocusTimerViewProps> = ({
               Target Chapter
             </label>
             <select
-              value={activeChapter.id}
+              value={activeChapter?.id ?? ""}
               onChange={(e) => setSelectedChapterId(e.target.value)}
               className="w-full px-3 py-2 text-sm bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg text-slate-900 dark:text-slate-100 focus:outline-none focus:border-teal-600"
             >
-              {subjectChapters.map((ch) => (
-                <option key={ch.id} value={ch.id}>
-                  {ch.title}
-                </option>
-              ))}
+              {subjectChapters.length === 0 ? (
+                <option value="">No chapters in subject yet</option>
+              ) : (
+                subjectChapters.map((ch) => (
+                  <option key={ch.id} value={ch.id}>
+                    {ch.title}
+                  </option>
+                ))
+              )}
             </select>
           </div>
 
@@ -216,7 +236,7 @@ export const FocusTimerView: React.FC<FocusTimerViewProps> = ({
               type="text"
               value={notes}
               onChange={(e) => setNotes(e.target.value)}
-              placeholder="e.g., Solve NCERT Exercise 7.4 integration problems"
+              placeholder="e.g., Concept notes and practice problems"
               className="w-full px-3 py-2 text-sm bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:border-teal-600"
             />
           </div>
@@ -225,11 +245,12 @@ export const FocusTimerView: React.FC<FocusTimerViewProps> = ({
         <div className="flex items-center gap-2 pt-1">
           <button
             type="button"
+            disabled={!activeChapter}
             onClick={() => {
               setCompletionBanner(null);
               setIsRunning((r) => !r);
             }}
-            className="flex-1 inline-flex items-center justify-center gap-2 px-4 py-2.5 text-sm font-medium rounded-lg bg-teal-700 hover:bg-teal-800 text-white transition-colors whitespace-nowrap"
+            className="flex-1 inline-flex items-center justify-center gap-2 px-4 py-2.5 text-sm font-medium rounded-lg bg-teal-700 hover:bg-teal-800 disabled:opacity-50 text-white transition-colors whitespace-nowrap"
           >
             {isRunning ? (
               <>
@@ -258,8 +279,9 @@ export const FocusTimerView: React.FC<FocusTimerViewProps> = ({
 
           <button
             type="button"
+            disabled={!activeChapter}
             onClick={handleCompleteNow}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0"
+            className="inline-flex items-center gap-1.5 px-3.5 py-2.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
           >
             <CheckCircle2 className="w-4 h-4 text-teal-600 dark:text-teal-400" />
             <span>Log Session</span>
@@ -281,7 +303,7 @@ export const FocusTimerView: React.FC<FocusTimerViewProps> = ({
               Focus Session Log
             </h3>
             <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-              Recorded deep work blocks and revision notes
+              Recorded deep work blocks stored in IndexedDB
             </p>
           </div>
           <span className="font-mono tabular-nums text-xs text-slate-500 dark:text-slate-400">
@@ -306,7 +328,7 @@ export const FocusTimerView: React.FC<FocusTimerViewProps> = ({
               </thead>
               <tbody className="divide-y divide-slate-200 dark:divide-slate-800 text-sm">
                 {sessions.map((session) => {
-                  const subj = getSubjectById(session.subjectId);
+                  const subj = getSubjectById(session.subjectId, subjects);
                   return (
                     <tr
                       key={session.id}
@@ -319,6 +341,12 @@ export const FocusTimerView: React.FC<FocusTimerViewProps> = ({
                         <div className="text-xs font-medium text-slate-900 dark:text-slate-100 mt-0.5">
                           {session.chapterTitle}
                         </div>
+                        {session.chapterReferenceStatus === "unavailable" ||
+                        session.chapterId === "unavailable" ? (
+                          <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                            Unavailable chapter · Historical record
+                          </div>
+                        ) : null}
                       </td>
                       <td className="py-3 pr-4 align-top text-xs text-slate-600 dark:text-slate-400 max-w-xs">
                         {session.notes}

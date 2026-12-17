@@ -1,13 +1,17 @@
-import type { ChapterDef, SubjectDef } from "../types";
+import type { ChapterRecord, SubjectId, SubjectRecord } from "../types";
 
-export const SUBJECTS: SubjectDef[] = [
+export const ACADEMIC_YEAR = "CBSE 2026–27";
+
+export const SUBJECTS: SubjectRecord[] = [
   {
     id: "physics",
     code: "042",
     name: "Physics",
     shortName: "Physics",
+    academicYear: ACADEMIC_YEAR,
     theoryMarks: 70,
     practicalMarks: 30,
+    order: 1,
     accentHex: "#0284C7",
     accentTextClass: "text-sky-700 dark:text-sky-400",
     accentBgClass: "bg-sky-600",
@@ -18,8 +22,10 @@ export const SUBJECTS: SubjectDef[] = [
     code: "043",
     name: "Chemistry",
     shortName: "Chemistry",
+    academicYear: ACADEMIC_YEAR,
     theoryMarks: 70,
     practicalMarks: 30,
+    order: 2,
     accentHex: "#0F766E",
     accentTextClass: "text-teal-700 dark:text-teal-400",
     accentBgClass: "bg-teal-600",
@@ -30,8 +36,10 @@ export const SUBJECTS: SubjectDef[] = [
     code: "041",
     name: "Mathematics",
     shortName: "Maths",
+    academicYear: ACADEMIC_YEAR,
     theoryMarks: 80,
     practicalMarks: 20,
+    order: 3,
     accentHex: "#4338CA",
     accentTextClass: "text-indigo-700 dark:text-indigo-400",
     accentBgClass: "bg-indigo-600",
@@ -42,8 +50,10 @@ export const SUBJECTS: SubjectDef[] = [
     code: "083",
     name: "Computer Science",
     shortName: "Comp Sci",
+    academicYear: ACADEMIC_YEAR,
     theoryMarks: 70,
     practicalMarks: 30,
+    order: 4,
     accentHex: "#059669",
     accentTextClass: "text-emerald-700 dark:text-emerald-400",
     accentBgClass: "bg-emerald-600",
@@ -54,8 +64,10 @@ export const SUBJECTS: SubjectDef[] = [
     code: "301",
     name: "English Core",
     shortName: "English",
+    academicYear: ACADEMIC_YEAR,
     theoryMarks: 80,
     practicalMarks: 20,
+    order: 5,
     accentHex: "#B45309",
     accentTextClass: "text-amber-700 dark:text-amber-400",
     accentBgClass: "bg-amber-600",
@@ -66,8 +78,10 @@ export const SUBJECTS: SubjectDef[] = [
     code: "048",
     name: "Physical Education",
     shortName: "Phys Ed",
+    academicYear: ACADEMIC_YEAR,
     theoryMarks: 70,
     practicalMarks: 30,
+    order: 6,
     accentHex: "#BE123C",
     accentTextClass: "text-rose-700 dark:text-rose-400",
     accentBgClass: "bg-rose-600",
@@ -75,308 +89,60 @@ export const SUBJECTS: SubjectDef[] = [
   },
 ];
 
-export const CHAPTERS: ChapterDef[] = [
-  // Physics (042)
-  {
-    id: "phy-1",
-    subjectId: "physics",
-    unit: "Unit I · Electrostatics",
-    title: "Electric Charges, Fields & Gauss's Law",
-    marksWeight: 8,
-    keyTopics: ["Coulomb's Law", "Electric Dipole", "Gauss's Theorem Applications"],
-  },
-  {
-    id: "phy-2",
-    subjectId: "physics",
-    unit: "Unit I · Electrostatics",
-    title: "Electrostatic Potential & Capacitance",
-    marksWeight: 8,
-    keyTopics: ["Equipotential Surfaces", "Parallel Plate Capacitor", "Dielectrics"],
-  },
-  {
-    id: "phy-3",
-    subjectId: "physics",
-    unit: "Unit II · Current Electricity",
-    title: "Current Electricity & Kirchhoff's Rules",
-    marksWeight: 7,
-    keyTopics: ["Drift Velocity", "Wheatstone Bridge", "Cells & Internal Resistance"],
-  },
-  {
-    id: "phy-4",
-    subjectId: "physics",
-    unit: "Unit III · Magnetism",
-    title: "Moving Charges, Magnetism & Matter",
-    marksWeight: 9,
-    keyTopics: ["Biot-Savart Law", "Ampere's Circuital Law", "Moving Coil Galvanometer"],
-  },
-  {
-    id: "phy-5",
-    subjectId: "physics",
-    unit: "Unit IV · EMI & AC",
-    title: "Electromagnetic Induction & Alternating Current",
-    marksWeight: 8,
-    keyTopics: ["Faraday & Lenz Laws", "LCR Series Resonance", "Transformers"],
-  },
-  {
-    id: "phy-6",
-    subjectId: "physics",
-    unit: "Unit V–VI · Optics",
-    title: "Electromagnetic Waves, Ray & Wave Optics",
-    marksWeight: 18,
-    keyTopics: ["Lens Maker's Formula", "YDSE Interference", "Diffraction & Optical Instruments"],
-  },
-  {
-    id: "phy-7",
-    subjectId: "physics",
-    unit: "Unit VII–VIII · Modern Physics",
-    title: "Dual Nature, Atoms & Nuclei",
-    marksWeight: 12,
-    keyTopics: ["Photoelectric Equation", "Bohr Model", "Binding Energy & Mass Defect"],
-  },
-  {
-    id: "phy-8",
-    subjectId: "physics",
-    unit: "Unit IX · Electronic Devices",
-    title: "Semiconductor Electronics",
-    marksWeight: 7,
-    keyTopics: ["p-n Junction Diode", "Half & Full Wave Rectifier", "Energy Bands"],
-  },
+/**
+ * Placeholder chapter slots for CBSE 2026-27.
+ * Official CBSE chapter lists are intentionally NOT invented here;
+ * users can edit these placeholders or add verified chapters directly in Syllabus Manager.
+ */
+export function buildPlaceholderChapters(): ChapterRecord[] {
+  const now = new Date().toISOString();
+  const chapters: ChapterRecord[] = [];
 
-  // Chemistry (043)
-  {
-    id: "chem-1",
-    subjectId: "chemistry",
-    unit: "Physical Chemistry",
-    title: "Solutions & Colligative Properties",
-    marksWeight: 7,
-    keyTopics: ["Raoult's Law", "Osmotic Pressure", "van't Hoff Factor"],
-  },
-  {
-    id: "chem-2",
-    subjectId: "chemistry",
-    unit: "Physical Chemistry",
-    title: "Electrochemistry",
-    marksWeight: 9,
-    keyTopics: ["Nernst Equation", "Kohlrausch's Law", "Fuel Cells & Corrosion"],
-  },
-  {
-    id: "chem-3",
-    subjectId: "chemistry",
-    unit: "Physical Chemistry",
-    title: "Chemical Kinetics",
-    marksWeight: 7,
-    keyTopics: ["First-Order Integrated Rate", "Half-Life", "Arrhenius Equation"],
-  },
-  {
-    id: "chem-4",
-    subjectId: "chemistry",
-    unit: "Inorganic Chemistry",
-    title: "d & f-Block Elements",
-    marksWeight: 7,
-    keyTopics: ["Variable Oxidation States", "KMnO4 & K2Cr2O7", "Lanthanoid Contraction"],
-  },
-  {
-    id: "chem-5",
-    subjectId: "chemistry",
-    unit: "Inorganic Chemistry",
-    title: "Coordination Compounds",
-    marksWeight: 7,
-    keyTopics: ["IUPAC Nomenclature", "VBT & Crystal Field Theory", "Isomerism"],
-  },
-  {
-    id: "chem-6",
-    subjectId: "chemistry",
-    unit: "Organic Chemistry",
-    title: "Haloalkanes & Haloarenes",
-    marksWeight: 6,
-    keyTopics: ["SN1 vs SN2 Mechanisms", "Optical Activity", "Aryl Halide Reactivity"],
-  },
-  {
-    id: "chem-7",
-    subjectId: "chemistry",
-    unit: "Organic Chemistry",
-    title: "Alcohols, Phenols & Ethers",
-    marksWeight: 6,
-    keyTopics: ["Acidity of Phenols", "Reimer-Tiemann & Kolbe", "Williamson Synthesis"],
-  },
-  {
-    id: "chem-8",
-    subjectId: "chemistry",
-    unit: "Organic Chemistry",
-    title: "Aldehydes, Ketones & Carboxylic Acids",
-    marksWeight: 8,
-    keyTopics: ["Aldol & Cannizzaro", "Nucleophilic Addition", "Acidic Strength Trends"],
-  },
-  {
-    id: "chem-9",
-    subjectId: "chemistry",
-    unit: "Organic Chemistry",
-    title: "Amines & Biomolecules",
-    marksWeight: 13,
-    keyTopics: ["Basicity of Amines", "Diazonium Salts", "Proteins, Carbohydrates & Nucleic Acids"],
-  },
+  for (const subject of SUBJECTS) {
+    chapters.push(
+      {
+        id: `${subject.id}-slot-1`,
+        subjectId: subject.id,
+        unit: "Placeholder Unit 01",
+        title: `${subject.name} — Syllabus Chapter Slot 1 (Placeholder)`,
+        status: "Not Started",
+        progressPercent: 0,
+        notes: "Replace this placeholder with your verified CBSE 2026–27 chapter.",
+        marksWeight: 0,
+        keyTopics: ["Awaiting verified CBSE 2026–27 syllabus"],
+        isPlaceholder: true,
+        academicYear: ACADEMIC_YEAR,
+        order: 1,
+        updatedAt: now,
+      },
+      {
+        id: `${subject.id}-slot-2`,
+        subjectId: subject.id,
+        unit: "Placeholder Unit 02",
+        title: `${subject.name} — Syllabus Chapter Slot 2 (Placeholder)`,
+        status: "Not Started",
+        progressPercent: 0,
+        notes: "Replace this placeholder with your verified CBSE 2026–27 chapter.",
+        marksWeight: 0,
+        keyTopics: ["Awaiting verified CBSE 2026–27 syllabus"],
+        isPlaceholder: true,
+        academicYear: ACADEMIC_YEAR,
+        order: 2,
+        updatedAt: now,
+      }
+    );
+  }
 
-  // Mathematics (041)
-  {
-    id: "math-1",
-    subjectId: "mathematics",
-    unit: "Unit I · Relations & Functions",
-    title: "Relations, Functions & Inverse Trigonometry",
-    marksWeight: 8,
-    keyTopics: ["Equivalence Relations", "Bijective Functions", "Principal Value Branches"],
-  },
-  {
-    id: "math-2",
-    subjectId: "mathematics",
-    unit: "Unit II · Algebra",
-    title: "Matrices & Determinants",
-    marksWeight: 10,
-    keyTopics: ["Invertible Matrices", "Adjoint & Inverse", "System of Linear Equations"],
-  },
-  {
-    id: "math-3",
-    subjectId: "mathematics",
-    unit: "Unit III · Calculus",
-    title: "Continuity, Differentiability & Applications",
-    marksWeight: 15,
-    keyTopics: ["Chain & Implicit Differentiation", "Increasing/Decreasing", "Maxima & Minima"],
-  },
-  {
-    id: "math-4",
-    subjectId: "mathematics",
-    unit: "Unit III · Calculus",
-    title: "Integrals & Applications of Integrals",
-    marksWeight: 12,
-    keyTopics: ["Integration by Parts", "Definite Integral Properties", "Area Under Curves"],
-  },
-  {
-    id: "math-5",
-    subjectId: "mathematics",
-    unit: "Unit III · Calculus",
-    title: "Differential Equations",
-    marksWeight: 8,
-    keyTopics: ["Order & Degree", "Variable Separable & Homogeneous", "Linear Differential Eq"],
-  },
-  {
-    id: "math-6",
-    subjectId: "mathematics",
-    unit: "Unit IV · Vectors & 3D",
-    title: "Vectors & Three-Dimensional Geometry",
-    marksWeight: 14,
-    keyTopics: ["Dot & Cross Product", "Shortest Distance Between Skew Lines", "Direction Cosines"],
-  },
-  {
-    id: "math-7",
-    subjectId: "mathematics",
-    unit: "Unit V–VI · LPP & Probability",
-    title: "Linear Programming & Probability",
-    marksWeight: 13,
-    keyTopics: ["Feasible Region & Corner Points", "Conditional Probability", "Bayes' Theorem"],
-  },
+  return chapters;
+}
 
-  // Computer Science (083)
-  {
-    id: "cs-1",
-    subjectId: "computer_science",
-    unit: "Unit I · Computational Thinking",
-    title: "Python Revision, Functions & Exception Handling",
-    marksWeight: 12,
-    keyTopics: ["Scope & Mutable Arguments", "try-except-finally", "Custom Raising"],
-  },
-  {
-    id: "cs-2",
-    subjectId: "computer_science",
-    unit: "Unit I · Computational Thinking",
-    title: "File Handling (Text, Binary & CSV)",
-    marksWeight: 14,
-    keyTopics: ["read/readline/readlines", "pickle dump & load", "csv.reader & csv.writer"],
-  },
-  {
-    id: "cs-3",
-    subjectId: "computer_science",
-    unit: "Unit I · Computational Thinking",
-    title: "Data Structures: Stack Operations",
-    marksWeight: 14,
-    keyTopics: ["LIFO Push & Pop", "List-based Stack Implementation", "Underflow & Overflow"],
-  },
-  {
-    id: "cs-4",
-    subjectId: "computer_science",
-    unit: "Unit II · Computer Networks",
-    title: "Networking, Topologies & Protocols",
-    marksWeight: 10,
-    keyTopics: ["LAN/MAN/WAN & Devices", "HTTP/FTP/TCP-IP/SMTP", "Network Layout Case Study"],
-  },
-  {
-    id: "cs-5",
-    subjectId: "computer_science",
-    unit: "Unit III · Database Management",
-    title: "Relational DB, SQL & Python-MySQL Connectivity",
-    marksWeight: 20,
-    keyTopics: ["DDL/DML & Aggregate Functions", "GROUP BY & Joins", "mysql.connector Cursor Flow"],
-  },
+export function getSubjectById(
+  id: string,
+  list: SubjectRecord[] = SUBJECTS
+): SubjectRecord {
+  return (list.find((s) => s.id === id) ?? SUBJECTS[0]) as SubjectRecord;
+}
 
-  // English Core (301)
-  {
-    id: "eng-1",
-    subjectId: "english",
-    unit: "Section A · Reading",
-    title: "Unseen Comprehension & Case-Based Passages",
-    marksWeight: 22,
-    keyTopics: ["Inference & Tone", "Vocabulary in Context", "Data-Chart Analysis"],
-  },
-  {
-    id: "eng-2",
-    subjectId: "english",
-    unit: "Section B · Creative Writing",
-    title: "Notices, Invitations, Letters & Articles/Reports",
-    marksWeight: 18,
-    keyTopics: ["Format Accuracy", "Job Application & Editor Letter", "Formal/Informal Replies"],
-  },
-  {
-    id: "eng-3",
-    subjectId: "english",
-    unit: "Section C · Flamingo",
-    title: "Flamingo Prose & Poetry",
-    marksWeight: 24,
-    keyTopics: ["The Last Lesson to Going Places", "Poetic Devices & Themes", "RTC Extract Questions"],
-  },
-  {
-    id: "eng-4",
-    subjectId: "english",
-    unit: "Section C · Vistas",
-    title: "Vistas Supplementary Reader",
-    marksWeight: 16,
-    keyTopics: ["The Third Level to Memories of Childhood", "Character Sketches", "Value-Based Long Answers"],
-  },
-
-  // Physical Education (048)
-  {
-    id: "pe-1",
-    subjectId: "physical_education",
-    unit: "Unit I–III · Planning & Yoga",
-    title: "Management of Sporting Events, Women & Yoga",
-    marksWeight: 21,
-    keyTopics: ["Knockout & League Fixtures", "Female Athlete Triad", "Asanas for Lifestyle Diseases"],
-  },
-  {
-    id: "pe-2",
-    subjectId: "physical_education",
-    unit: "Unit IV–VI · Nutrition & Testing",
-    title: "CWSN, Sports Nutrition & Test Measurement",
-    marksWeight: 21,
-    keyTopics: ["Macro & Micronutrients", "SAI Khelo India Fitness Test", "Rikli & Jones Senior Test"],
-  },
-  {
-    id: "pe-3",
-    subjectId: "physical_education",
-    unit: "Unit VII–X · Sports Science",
-    title: "Physiology, Biomechanics, Psychology & Training",
-    marksWeight: 28,
-    keyTopics: ["Newton's Laws & Projectile", "Soft Tissue & Bone Injuries", "Strength, Endurance & Speed Methods"],
-  },
-];
-
-export function getSubjectById(id: string) {
-  return SUBJECTS.find((s) => s.id === id) ?? SUBJECTS[0];
+export function isValidSubjectId(id: string): id is SubjectId {
+  return SUBJECTS.some((s) => s.id === id);
 }
