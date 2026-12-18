@@ -229,7 +229,9 @@ export function getSubjectProgressStats(
   subjectId: SubjectId,
   chapters: ChapterRecord[]
 ) {
-  const subjectChapters = chapters.filter((c) => c.subjectId === subjectId);
+  const subjectChapters = chapters.filter(
+    (c) => c.subjectId === subjectId && !c.archived
+  );
   const totalChapters = subjectChapters.length;
   if (totalChapters === 0) {
     return {

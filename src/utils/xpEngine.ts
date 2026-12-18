@@ -19,6 +19,9 @@ export const REWARD_RULES = {
   dailyStudyGoalXp: 50,
   weeklyStudyGoalXp: 150,
   weeklyGoalDaysMultiplier: 5, // Weekly target = dailyGoalMinutes * 5
+  questionPracticeCorrectXp: 8,
+  diagnosticPassXp: 40,
+  levelAssessmentPassXp: 100,
 } as const;
 
 export function calculateFocusSessionXp(params: {

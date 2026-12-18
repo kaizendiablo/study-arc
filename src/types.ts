@@ -12,6 +12,14 @@ export type ChapterStatus =
   | "Practised"
   | "Mastered";
 
+export type AdaptiveChapterState =
+  | "Locked"
+  | "Available"
+  | "Learning"
+  | "Practising"
+  | "Revision Due"
+  | "Mastered";
+
 export type MissionKey = "concepts" | "ncert" | "pyqs";
 
 export interface ChapterMilestones {
@@ -35,6 +43,12 @@ export interface SubjectRecord {
   accentStrokeClass: string;
 }
 
+export type CurriculumContentOrigin =
+  | "official_cbse"
+  | "internal_structured"
+  | "ai_supplementary"
+  | "user_added";
+
 export interface ChapterRecord {
   id: string;
   subjectId: SubjectId;
@@ -44,11 +58,29 @@ export interface ChapterRecord {
   progressPercent: number;
   notes: string;
   marksWeight: number;
+  weightageVerified?: boolean;
+  internalImportance?: "Core" | "High" | "Standard";
   keyTopics: string[];
   isPlaceholder: boolean;
   academicYear: string;
   order: number;
   updatedAt: string;
+  // Phase 4.1 CBSE Curriculum Sync provenance & safe archival fields
+  originType?: CurriculumContentOrigin;
+  canonicalKey?: string;
+  officialUnitCode?: string;
+  subtopics?: string[];
+  learningObjectives?: string[];
+  practicalRequirements?: string[];
+  assessmentComponents?: string[];
+  prescribedBooks?: string[];
+  sourceUrl?: string;
+  sourceDocumentHash?: string;
+  sourcePageReference?: string;
+  archived?: boolean;
+  archivedAt?: string | null;
+  replacedByChapterId?: string | null;
+  previousTitle?: string;
 }
 
 export interface MissionRecord {
@@ -82,6 +114,7 @@ export interface StudySessionLog {
 
 export type TaskPriority = "Low" | "Medium" | "High";
 export type TaskStatus = "pending" | "completed";
+export type PlannerTaskType = "Learning" | "Practice" | "Assessment" | "Revision" | "Break";
 
 export interface StudyTaskRecord {
   id: string;
@@ -90,15 +123,24 @@ export interface StudyTaskRecord {
   chapterId: string;
   chapterTitle: string;
   chapterReferenceStatus?: ChapterReferenceStatus;
+  topic?: string;
+  taskType?: PlannerTaskType;
   plannedDate: string; // YYYY-MM-DD (local date)
   plannedMinutes: number;
   priority: TaskPriority;
+  recommendedQuestionCount?: number;
+  difficulty?: QuestionDifficulty;
+  reason?: string;
+  completionCriteria?: string;
+  source?: "manual" | "ai_planner" | "rule_planner" | "revision";
   status: TaskStatus;
   notes: string;
   completedAt: string | null;
   xpAwardedAmount?: number;
   xpGrantTransactionId?: string | null;
   xpToggleCount?: number;
+  curriculumReviewFlag?: boolean;
+  curriculumReviewReason?: string;
   createdAt: string;
   updatedAt: string;
 }
@@ -110,6 +152,7 @@ export interface RevisionHistoryEntry {
   completedDate: string; // YYYY-MM-DD
   completedAt: string; // ISO timestamp
   notes?: string;
+  understood?: boolean;
 }
 
 export interface RevisionItemRecord {
@@ -118,6 +161,12 @@ export interface RevisionItemRecord {
   chapterId: string;
   chapterTitle: string;
   chapterReferenceStatus?: ChapterReferenceStatus;
+  topic?: string;
+  recommendedMinutes?: number;
+  recommendedQuestionCount?: number;
+  revisionMethod?: string;
+  selectionReason?: string;
+  understood?: boolean | null;
   cycleIndex: number; // 0..4 corresponding to [1, 3, 7, 14, 30]
   intervalDays: number;
   nextDueDate: string; // YYYY-MM-DD
@@ -136,6 +185,9 @@ export type XpSourceType =
   | "daily_goal"
   | "weekly_goal"
   | "revision"
+  | "question_practice"
+  | "diagnostic_pass"
+  | "level_assessment_pass"
   | "legacy_baseline";
 
 export interface XpTransactionRecord {
@@ -188,6 +240,282 @@ export interface UserPreferences {
   darkMode: boolean;
 }
 
+// ============================================================
+// PHASE 4 — ADAPTIVE LEARNING OS TYPES
+// ============================================================
+
+export type AcademicLevelNumber = 1 | 2 | 3 | 4 | 5;
+export type AcademicLevelTitle =
+  | "INITIATE"
+  | "APPRENTICE"
+  | "SPECIALIST"
+  | "ELITE"
+  | "MASTER";
+
+export interface AcademicLevelRequirementRule {
+  level: AcademicLevelNumber;
+  title: AcademicLevelTitle;
+  subtitle: string;
+  minSyllabusCompletionPercent: number;
+  minDemonstratedMasteryPercent: number;
+  minSubjectCoverageCount: number;
+  minEvidenceChapters: number;
+  requiredPrerequisitePasses: number;
+  requiresLevelAssessment: boolean;
+  levelAssessmentPassPercent: number;
+  description: string;
+}
+
+export interface AcademicProgressionPolicyRecord {
+  id: "default";
+  version: number;
+  updatedAt: string;
+  levels: AcademicLevelRequirementRule[];
+}
+
+export interface AcademicProgressionHistoryRecord {
+  id: string;
+  fromLevel: AcademicLevelNumber;
+  toLevel: AcademicLevelNumber;
+  toTitle: AcademicLevelTitle;
+  syllabusCompletionPercent: number;
+  demonstratedMasteryPercent: number | null;
+  trigger: "milestone_reached" | "level_assessment" | "policy_recalibration";
+  achievedAt: string;
+}
+
+export interface StudentProfileRecord {
+  id: "main";
+  name: string;
+  avatarId: string;
+  classLevel: string;
+  board: string;
+  academicYear: string;
+  configuredSubjects: SubjectId[];
+  preferredSubjects: SubjectId[];
+  dailyAvailableMinutes: number;
+  targetExamGoal: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ExamEventRecord {
+  id: string;
+  title: string;
+  subjectId: SubjectId | "all";
+  examDate: string; // YYYY-MM-DD
+  targetChapterIds: string[];
+  notes: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type DependencyStrength = "required" | "recommended";
+
+export interface ChapterDependencyRecord {
+  id: string;
+  chapterId: string;
+  prerequisiteChapterId: string;
+  requiredConcept: string;
+  strength: DependencyStrength;
+  minDiagnosticPercent: number;
+  reason: string;
+  verified: boolean;
+  sourceLabel: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface PrerequisiteUnlockRecord {
+  id: string;
+  chapterId: string;
+  prerequisiteChapterId: string;
+  method: "diagnostic" | "prerequisite_mastered" | "manual_override";
+  scorePercent?: number;
+  weakConcepts?: string[];
+  warningAcknowledged?: boolean;
+  unlockedAt: string;
+}
+
+export type QuestionCategory =
+  | "MCQ"
+  | "Assertion and Reason"
+  | "Very Short Answer"
+  | "Short Answer"
+  | "Long Answer"
+  | "Case-Based"
+  | "Numerical Problem"
+  | "Derivation"
+  | "Application-Based"
+  | "Programming"
+  | "Subject-Specific";
+
+export type QuestionDifficulty = "Easy" | "Medium" | "Hard" | "Board Level";
+
+export type QuestionSourceType = "ai_generated" | "verified_pyq" | "manual_local";
+
+export interface QuestionRecord {
+  id: string;
+  subjectId: SubjectId;
+  chapterId: string;
+  chapterTitle: string;
+  topic: string;
+  category: QuestionCategory;
+  difficulty: QuestionDifficulty;
+  marks: number;
+  prompt: string;
+  options?: string[];
+  correctOptionIndex?: number;
+  correctAnswerText: string;
+  markingScheme: string[];
+  explanation: string;
+  conceptTags: string[];
+  sourceType: QuestionSourceType;
+  sourceNote: string;
+  pyqYearLabel?: string;
+  bookmarked: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface EvaluationResult {
+  isCorrect: boolean | null;
+  marksAwarded: number;
+  maxMarks: number;
+  expectedPoints: string[];
+  missingConcepts: string[];
+  calculationErrors: string[];
+  incorrectReasoning: string[];
+  suggestedCorrection: string;
+  modelAnswer: string;
+  evaluationMode: "deterministic" | "ai_assisted" | "rubric_fallback";
+  confidenceLabel: string;
+  disclaimer?: string;
+}
+
+export interface QuestionAttemptRecord {
+  id: string;
+  questionId: string;
+  subjectId: SubjectId;
+  chapterId: string;
+  topic: string;
+  category: QuestionCategory;
+  difficulty: QuestionDifficulty;
+  assessmentId?: string;
+  studentAnswer: string;
+  selectedOptionIndex?: number;
+  isCorrect: boolean;
+  marksAwarded: number;
+  maxMarks: number;
+  evaluation: EvaluationResult;
+  timeSpentSeconds: number;
+  attemptedAt: string;
+}
+
+export type AssessmentMode =
+  | "chapter_practice"
+  | "topic_practice"
+  | "mixed_practice"
+  | "timed_practice"
+  | "diagnostic"
+  | "level_assessment";
+
+export interface AssessmentRecord {
+  id: string;
+  title: string;
+  mode: AssessmentMode;
+  subjectId: SubjectId | "all";
+  chapterId?: string;
+  prerequisiteChapterId?: string;
+  targetChapterId?: string;
+  targetLevel?: AcademicLevelNumber;
+  questionIds: string[];
+  timeLimitMinutes?: number;
+  passPercent: number;
+  status: "in_progress" | "completed";
+  createdAt: string;
+  completedAt?: string | null;
+}
+
+export interface AssessmentResultRecord {
+  id: string;
+  assessmentId: string;
+  mode: AssessmentMode;
+  subjectId: SubjectId | "all";
+  chapterId?: string;
+  prerequisiteChapterId?: string;
+  targetChapterId?: string;
+  targetLevel?: AcademicLevelNumber;
+  totalQuestions: number;
+  correctCount: number;
+  marksAwarded: number;
+  maxMarks: number;
+  scorePercent: number;
+  passed: boolean;
+  weakTopics: string[];
+  durationSeconds: number;
+  completedAt: string;
+}
+
+export type MistakeCategory =
+  | "Conceptual error"
+  | "Calculation error"
+  | "Formula error"
+  | "Misreading the question"
+  | "Incomplete answer"
+  | "Time management"
+  | "Programming or syntax error";
+
+export interface MistakeRecord {
+  id: string;
+  subjectId: SubjectId;
+  chapterId: string;
+  chapterTitle: string;
+  topic: string;
+  questionId: string;
+  questionPrompt: string;
+  attemptId: string;
+  category: MistakeCategory;
+  studentAnswer: string;
+  correctAnswerOrExplanation: string;
+  corrected: boolean;
+  correctedAt: string | null;
+  createdAt: string;
+}
+
+export interface ProposedScheduleBlock {
+  tempId: string;
+  title: string;
+  subjectId: SubjectId;
+  chapterId: string;
+  chapterTitle: string;
+  topic: string;
+  taskType: PlannerTaskType;
+  plannedDate: string;
+  plannedMinutes: number;
+  priority: TaskPriority;
+  recommendedQuestionCount?: number;
+  difficulty?: QuestionDifficulty;
+  reason: string;
+  completionCriteria: string;
+  accepted?: boolean;
+  rejected?: boolean;
+}
+
+export interface ScheduleRecommendationRecord {
+  id: string;
+  scope: "daily" | "weekly";
+  targetDate: string;
+  dailyAvailableMinutes: number;
+  engineMode: "ai_assisted" | "rule_based";
+  summaryReason: string;
+  instructions?: string;
+  blocks: ProposedScheduleBlock[];
+  status: "pending_approval" | "applied" | "dismissed";
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface QuizQuestion {
   question: string;
   options: string[];
@@ -200,9 +528,224 @@ export type ActiveTab =
   | "overview"
   | "planner"
   | "syllabus"
+  | "questions"
   | "revisions"
   | "focus"
+  | "academic"
+  | "curriculum"
+  | "profile"
   | "ai-lab";
+
+// ============================================================
+// PHASE 4.1 — SELF-UPDATING CBSE CURRICULUM INTELLIGENCE TYPES
+// ============================================================
+
+export type OfficialSourceType =
+  | "curriculum_portal"
+  | "curriculum_overview"
+  | "subject_syllabus_pdf"
+  | "reduced_modified_pdf"
+  | "circulars_portal"
+  | "assessment_notice";
+
+export interface OfficialSourceEntry {
+  id: string;
+  name: string;
+  url: string;
+  sourceType: OfficialSourceType;
+  subjectId?: SubjectId;
+  subjectCode?: string;
+  academicYear: string;
+  description: string;
+  enabled: boolean;
+  checkFrequencyDays: number;
+}
+
+export type SourceMonitorStatus =
+  | "verified"
+  | "unchanged"
+  | "failed"
+  | "unverified"
+  | "pending";
+
+export interface SourceFetchState {
+  sourceId: string;
+  name: string;
+  url: string;
+  sourceType: OfficialSourceType;
+  subjectId?: SubjectId;
+  subjectCode?: string;
+  status: SourceMonitorStatus;
+  httpStatus?: number;
+  etag?: string;
+  lastModified?: string;
+  sha256?: string;
+  checkedAt?: string;
+  lastSuccessAt?: string;
+  errorMessage?: string;
+  pageCount?: number;
+}
+
+export interface ExtractedTopicNode {
+  title: string;
+  subtopics: string[];
+  pageReference: string;
+}
+
+export interface ExtractedChapterSpec {
+  canonicalKey: string;
+  subjectId: SubjectId;
+  unitCode: string;
+  unitTitle: string;
+  chapterNumber?: number;
+  chapterTitle: string;
+  topics: ExtractedTopicNode[];
+  officialWeightage: number | null;
+  weightageNote?: string;
+  learningObjectives: string[];
+  practicalRequirements: string[];
+  assessmentComponents: string[];
+  prescribedBooks: string[];
+  pageReference: string;
+  originType: "official_cbse";
+  extractionConfidence: "high" | "medium" | "low";
+  sourceUrl: string;
+  sourceDocumentHash: string;
+}
+
+export interface ExtractedSubjectSyllabus {
+  subjectId: SubjectId;
+  subjectCode: string;
+  subjectName: string;
+  academicYear: string;
+  sourceUrl: string;
+  documentHash: string;
+  etag?: string;
+  lastModified?: string;
+  totalTheoryMarks: number | null;
+  totalPracticalMarks: number | null;
+  unitWeightages: Array<{ unitTitle: string; marks: number; pageReference: string }>;
+  chapters: ExtractedChapterSpec[];
+  practicalSummary: string[];
+  assessmentDesign: string[];
+  prescribedBooks: string[];
+  learningOutcomes: string[];
+  extractionWarnings: string[];
+  extractionReliable: boolean;
+  extractedAt: string;
+}
+
+export type CurriculumChangeType =
+  | "new_chapter"
+  | "removed_chapter"
+  | "renamed_chapter"
+  | "merged_or_split_chapter"
+  | "topics_changed"
+  | "practical_changed"
+  | "assessment_changed"
+  | "weightage_changed"
+  | "academic_year_changed"
+  | "manual_review_required";
+
+export type CurriculumVerificationCategory = "A" | "B" | "C";
+
+export type CurriculumUpdateStatus =
+  | "detected"
+  | "verified"
+  | "awaiting_approval"
+  | "applied"
+  | "rejected";
+
+export interface CurriculumChangeItem {
+  id: string;
+  subjectId: SubjectId | "all";
+  subjectCode: string;
+  changeType: CurriculumChangeType;
+  category: CurriculumVerificationCategory;
+  status: CurriculumUpdateStatus;
+  affectedChapterKey?: string;
+  affectedChapterTitle: string;
+  affectedTopic?: string;
+  oldValue: string;
+  newValue: string;
+  sourceUrl: string;
+  sourceDocumentName: string;
+  sourceDocumentHash: string;
+  pageReference: string;
+  confidenceLevel: number;
+  confidenceLabel: "High" | "Medium" | "Low";
+  explanation: string;
+  proposedChapter?: ExtractedChapterSpec;
+  renameTargetTitle?: string;
+  detectedAt: string;
+  resolvedAt?: string | null;
+}
+
+export interface CurriculumChangeReport {
+  reportId: string;
+  previousVersion: string | null;
+  newVersion: string;
+  academicYear: string;
+  generatedAt: string;
+  summary: string;
+  changes: CurriculumChangeItem[];
+  warnings: string[];
+}
+
+export interface CurriculumManifest {
+  schema: "study-arc-cbse-manifest";
+  manifestVersion: string;
+  academicYear: string;
+  generatedAt: string;
+  sourcePortalUrl: string;
+  generator: "github_actions" | "server_sync" | "baseline_extractor";
+  subjects: Partial<Record<SubjectId, ExtractedSubjectSyllabus>>;
+  sources: SourceFetchState[];
+  changeReport?: CurriculumChangeReport;
+  checksum: string;
+}
+
+export interface CurriculumMetaRecord {
+  id: "main";
+  localCurriculumVersion: string | null;
+  latestAvailableVersion: string | null;
+  academicYear: string;
+  connectionStatus: "connected" | "offline" | "error" | "not_checked";
+  lastCheckedAt: string | null;
+  lastSuccessfulSyncAt: string | null;
+  nextScheduledCheckAt: string | null;
+  lastError: string | null;
+  lastManifestUrl: string;
+  lastManifestChecksum: string | null;
+  lastManifestEtag: string | null;
+}
+
+export interface ChapterIdMappingRecord {
+  id: string;
+  subjectId: SubjectId;
+  oldChapterId: string;
+  oldTitle: string;
+  newChapterId: string;
+  newTitle: string;
+  canonicalKey: string;
+  mappedAt: string;
+}
+
+export interface CurriculumUpdateHistoryRecord {
+  id: string;
+  manifestVersion: string;
+  changeId: string;
+  subjectId: SubjectId | "all";
+  changeType: CurriculumChangeType;
+  category: CurriculumVerificationCategory;
+  status: CurriculumUpdateStatus;
+  summary: string;
+  oldValue: string;
+  newValue: string;
+  sourceUrl: string;
+  pageReference: string;
+  recordedAt: string;
+}
 
 export interface StudyArcBackup {
   schema: "study-arc-backup";
@@ -220,5 +763,24 @@ export interface StudyArcBackup {
     revisionItems?: RevisionItemRecord[];
     xpTransactions?: XpTransactionRecord[];
     practiceLogs?: PracticeLogRecord[];
+    // Phase 4 stores (optional for backward compatibility with v1–v4 backups)
+    studentProfile?: StudentProfileRecord | null;
+    progressionPolicy?: AcademicProgressionPolicyRecord | null;
+    academicProgressionHistory?: AcademicProgressionHistoryRecord[];
+    exams?: ExamEventRecord[];
+    chapterDependencies?: ChapterDependencyRecord[];
+    prerequisiteUnlocks?: PrerequisiteUnlockRecord[];
+    questions?: QuestionRecord[];
+    questionAttempts?: QuestionAttemptRecord[];
+    assessments?: AssessmentRecord[];
+    assessmentResults?: AssessmentResultRecord[];
+    mistakes?: MistakeRecord[];
+    scheduleRecommendations?: ScheduleRecommendationRecord[];
+    // Phase 4.1 Curriculum Intelligence stores (optional for v1–v5 compatibility)
+    curriculumMeta?: CurriculumMetaRecord | null;
+    curriculumSources?: SourceFetchState[];
+    curriculumPendingUpdates?: CurriculumChangeItem[];
+    curriculumUpdateHistory?: CurriculumUpdateHistoryRecord[];
+    chapterIdMappings?: ChapterIdMappingRecord[];
   };
 }

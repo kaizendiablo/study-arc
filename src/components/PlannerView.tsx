@@ -13,12 +13,18 @@ import {
 import { getSubjectById } from "../data/curriculum";
 import type {
   ChapterRecord,
+  ExamEventRecord,
+  MistakeRecord,
+  RevisionItemRecord,
+  ScheduleRecommendationRecord,
   StudyTaskRecord,
   SubjectId,
   SubjectRecord,
   TaskPriority,
 } from "../types";
+import type { CentralAcademicSnapshot } from "../academic/academicEngine";
 import {
+  clearTaskCurriculumReviewFlag,
   createStudyTask,
   deleteStudyTask,
   isValidIsoCalendarDate,
@@ -29,12 +35,21 @@ import { getTodayIso } from "../utils/gamification";
 import { getLocalWeekRange } from "../utils/streakEngine";
 import { getSubjectVisualTheme } from "../utils/subjectTheme";
 import { calculateTaskCompletionXp } from "../utils/xpEngine";
+import { AdaptivePlannerView } from "./AdaptivePlannerView";
+import { DailyRevisionBlock } from "./DailyRevisionBlock";
 
 interface PlannerViewProps {
+  snapshot: CentralAcademicSnapshot;
   subjects: SubjectRecord[];
   chapters: ChapterRecord[];
   tasks: StudyTaskRecord[];
+  revisions: RevisionItemRecord[];
+  mistakes: MistakeRecord[];
+  exams: ExamEventRecord[];
+  recommendations: ScheduleRecommendationRecord[];
   onStartFocusFromTask: (task: StudyTaskRecord) => void;
+  onPracticeChapter: (chapter: ChapterRecord, topic?: string) => void;
+  onOpenRevisionsTab: () => void;
 }
 
 type PlanScope = "daily" | "weekly" | "all";
@@ -54,10 +69,17 @@ function priorityTextClass(priority: TaskPriority): string {
 }
 
 export const PlannerView: React.FC<PlannerViewProps> = ({
+  snapshot,
   subjects,
   chapters,
   tasks,
+  revisions,
+  mistakes,
+  exams,
+  recommendations,
   onStartFocusFromTask,
+  onPracticeChapter,
+  onOpenRevisionsTab,
 }) => {
   const todayIso = getTodayIso();
   const [scope, setScope] = useState<PlanScope>("daily");
@@ -298,6 +320,30 @@ export const PlannerView: React.FC<PlannerViewProps> = ({
 
   return (
     <div className="space-y-6">
+      {/* AI & Rule-Based Adaptive Planner + Exam Tracker */}
+      <AdaptivePlannerView
+        snapshot={snapshot}
+        subjects={subjects}
+        tasks={tasks}
+        revisions={revisions}
+        mistakes={mistakes}
+        exams={exams}
+        recommendations={recommendations}
+        targetDate={selectedDate}
+      />
+
+      {/* Permanent Daily Revision Block */}
+      <DailyRevisionBlock
+        snapshot={snapshot}
+        subjects={subjects}
+        revisions={revisions}
+        mistakes={mistakes}
+        exams={exams}
+        compact
+        onPracticeChapter={onPracticeChapter}
+        onOpenRevisionsTab={onOpenRevisionsTab}
+      />
+
       {/* Planner Command Header */}
       <section className="bg-white/95 dark:bg-[#0D1426]/90 backdrop-blur-md border border-slate-200/90 dark:border-slate-800/90 rounded-2xl p-5 space-y-4">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
@@ -529,6 +575,14 @@ export const PlannerView: React.FC<PlannerViewProps> = ({
                         <Clock className="w-3 h-3" />
                         {task.plannedMinutes}m
                       </span>
+                      {task.taskType ? (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span className="font-mono text-violet-600 dark:text-violet-400">
+                            {task.taskType}
+                          </span>
+                        </>
+                      ) : null}
                       {isOverdue ? (
                         <>
                           <span aria-hidden="true">·</span>
@@ -550,10 +604,32 @@ export const PlannerView: React.FC<PlannerViewProps> = ({
                       {task.title}
                     </h3>
 
-                    {task.notes ? (
+                    {task.reason || task.completionCriteria ? (
+                      <p className="text-xs text-slate-500 dark:text-slate-400">
+                        {task.reason ? `${task.reason} ` : ""}
+                        {task.completionCriteria ? `Criteria: ${task.completionCriteria}` : ""}
+                      </p>
+                    ) : task.notes ? (
                       <p className="text-xs text-slate-500 dark:text-slate-400">
                         {task.notes}
                       </p>
+                    ) : null}
+
+                    {task.curriculumReviewFlag ? (
+                      <div className="mt-1.5 inline-flex flex-wrap items-center gap-2 px-2.5 py-1 rounded-lg bg-amber-500/10 border border-amber-500/35 text-[11px] text-amber-800 dark:text-amber-300">
+                        <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                        <span>
+                          {task.curriculumReviewReason ||
+                            "CBSE syllabus updated for this chapter — please review task scope."}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => void clearTaskCurriculumReviewFlag(task.id)}
+                          className="underline font-medium hover:opacity-80"
+                        >
+                          Dismiss
+                        </button>
+                      </div>
                     ) : null}
                   </div>
                 </div>

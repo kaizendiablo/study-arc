@@ -47,6 +47,7 @@ export const RevisionsView: React.FC<RevisionsViewProps> = ({
   );
   const [startDateIso, setStartDateIso] = useState<string>(todayIso);
   const [feedback, setFeedback] = useState<string | null>(null);
+  const [confirmingId, setConfirmingId] = useState<string | null>(null);
 
   const subjectChapters = useMemo(
     () => chapters.filter((c) => c.subjectId === selectedSubject),
@@ -76,6 +77,7 @@ export const RevisionsView: React.FC<RevisionsViewProps> = ({
       scheduledFor: string;
       completedDate: string;
       completedAt: string;
+      understood?: boolean;
     }> = [];
     for (const rev of revisions) {
       for (const h of rev.history) {
@@ -88,6 +90,7 @@ export const RevisionsView: React.FC<RevisionsViewProps> = ({
           scheduledFor: h.scheduledFor,
           completedDate: h.completedDate,
           completedAt: h.completedAt,
+          understood: h.understood,
         });
       }
     }
@@ -108,16 +111,24 @@ export const RevisionsView: React.FC<RevisionsViewProps> = ({
     }
   };
 
-  const handleCompleteRevision = async (rev: RevisionItemRecord) => {
+  const handleCompleteRevision = async (
+    rev: RevisionItemRecord,
+    understood: boolean
+  ) => {
     const res = await completeRevisionItem({
       revisionId: rev.id,
       completedDateIso: todayIso,
+      understood,
     });
+    setConfirmingId(null);
     if (res.item) {
+      const outcomeNote = understood
+        ? "Marked Understood."
+        : "Marked as needing extra practice.";
       setFeedback(
         res.item.status === "completed_cycle"
-          ? `Completed all 5 spaced-revision cycles for "${res.item.chapterTitle}" (+${res.xpAwarded} XP).`
-          : `Completed Cycle ${res.item.cycleIndex} (+${res.xpAwarded} XP). Next review scheduled for ${res.item.nextDueDate} (+${res.item.intervalDays}d).`
+          ? `Completed all 5 spaced-revision cycles for "${res.item.chapterTitle}" (+${res.xpAwarded} XP). ${outcomeNote}`
+          : `Completed Cycle ${res.item.cycleIndex} (+${res.xpAwarded} XP). ${outcomeNote} Next review scheduled for ${res.item.nextDueDate} (+${res.item.intervalDays}d).`
       );
     }
   };
@@ -202,14 +213,33 @@ export const RevisionsView: React.FC<RevisionsViewProps> = ({
             +1d
           </button>
 
-          <button
-            type="button"
-            onClick={() => handleCompleteRevision(rev)}
-            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium rounded-lg bg-sky-600 hover:bg-sky-500 text-white active:scale-[0.98] transition-all whitespace-nowrap shrink-0"
-          >
-            <CheckCircle2 className="w-3.5 h-3.5" />
-            <span>Mark Reviewed (+{REWARD_RULES.revisionCompleteXp} XP)</span>
-          </button>
+          {confirmingId === rev.id ? (
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => handleCompleteRevision(rev, true)}
+                className="px-3 py-1.5 text-xs font-medium rounded-lg bg-sky-600 hover:bg-sky-500 text-white whitespace-nowrap"
+              >
+                Understood (+{REWARD_RULES.revisionCompleteXp} XP)
+              </button>
+              <button
+                type="button"
+                onClick={() => handleCompleteRevision(rev, false)}
+                className="px-3 py-1.5 text-xs font-medium rounded-lg border border-amber-400/60 text-amber-700 dark:text-amber-300 hover:bg-amber-500/10 whitespace-nowrap"
+              >
+                Needs Practice
+              </button>
+            </div>
+          ) : (
+            <button
+              type="button"
+              onClick={() => setConfirmingId(rev.id)}
+              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium rounded-lg bg-sky-600 hover:bg-sky-500 text-white active:scale-[0.98] transition-all whitespace-nowrap shrink-0"
+            >
+              <CheckCircle2 className="w-3.5 h-3.5" />
+              <span>Mark Reviewed (+{REWARD_RULES.revisionCompleteXp} XP)</span>
+            </button>
+          )}
 
           <button
             type="button"
@@ -379,6 +409,11 @@ export const RevisionsView: React.FC<RevisionsViewProps> = ({
                       </span>
                       <span className="font-mono tabular-nums text-[11px] text-slate-500 dark:text-slate-400">
                         {h.completedDate}
+                        {h.understood !== undefined
+                          ? h.understood
+                            ? " · Clear"
+                            : " · Weak"
+                          : ""}
                       </span>
                     </div>
                     <div className="text-xs font-medium text-slate-900 dark:text-slate-100 truncate">

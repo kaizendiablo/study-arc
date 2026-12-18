@@ -7,15 +7,39 @@ import {
   isValidSubjectId,
 } from "../data/curriculum";
 import type {
+  AcademicLevelNumber,
+  AcademicLevelTitle,
+  AcademicProgressionHistoryRecord,
+  AcademicProgressionPolicyRecord,
+  AssessmentRecord,
+  AssessmentResultRecord,
+  ChapterDependencyRecord,
+  ChapterIdMappingRecord,
   ChapterRecord,
   ChapterReferenceStatus,
   ChapterStatus,
+  CurriculumChangeItem,
+  CurriculumManifest,
+  CurriculumMetaRecord,
+  CurriculumUpdateHistoryRecord,
+  DependencyStrength,
+  ExamEventRecord,
   FocusMode,
   MissionKey,
   MissionRecord,
+  MistakeRecord,
   PracticeLogRecord,
+  PrerequisiteUnlockRecord,
   ProgressRecord,
+  ProposedScheduleBlock,
+  QuestionAttemptRecord,
+  QuestionCategory,
+  QuestionDifficulty,
+  QuestionRecord,
   RevisionItemRecord,
+  ScheduleRecommendationRecord,
+  SourceFetchState,
+  StudentProfileRecord,
   StudyArcBackup,
   StudySessionLog,
   StudyTaskRecord,
@@ -50,6 +74,22 @@ import {
   advanceRevisionOnCompletion,
   buildNewRevisionItem,
 } from "../utils/revisionEngine";
+import {
+  createDefaultProgressionPolicy,
+  createDefaultStudentProfile,
+} from "../academic/academicProgression";
+import {
+  suggestVerifiedDependenciesForChapters,
+  wouldCreateDependencyCycle,
+} from "../academic/curriculumGraph";
+import {
+  buildChapterRecordFromExtracted,
+  buildDefaultMissionsForNewChapter,
+  computeCurriculumSyncPlan,
+  createInitialCurriculumMeta,
+  createInitialSourceFetchStates,
+} from "../curriculum/curriculumSyncEngine";
+import { STARTER_LOCAL_QUESTIONS } from "../questions/questionRepository";
 
 export const UNAVAILABLE_CHAPTER_ID = "unavailable";
 
@@ -106,6 +146,25 @@ export class StudyArcDatabase extends Dexie {
   revisionItems!: Table<RevisionItemRecord, string>;
   xpTransactions!: Table<XpTransactionRecord, string>;
   practiceLogs!: Table<PracticeLogRecord, string>;
+  // Phase 4 Adaptive Learning OS tables
+  studentProfile!: Table<StudentProfileRecord, string>;
+  progressionPolicy!: Table<AcademicProgressionPolicyRecord, string>;
+  academicProgressionHistory!: Table<AcademicProgressionHistoryRecord, string>;
+  exams!: Table<ExamEventRecord, string>;
+  chapterDependencies!: Table<ChapterDependencyRecord, string>;
+  prerequisiteUnlocks!: Table<PrerequisiteUnlockRecord, string>;
+  questions!: Table<QuestionRecord, string>;
+  questionAttempts!: Table<QuestionAttemptRecord, string>;
+  assessments!: Table<AssessmentRecord, string>;
+  assessmentResults!: Table<AssessmentResultRecord, string>;
+  mistakes!: Table<MistakeRecord, string>;
+  scheduleRecommendations!: Table<ScheduleRecommendationRecord, string>;
+  // Phase 4.1 Self-Updating CBSE Curriculum Intelligence tables
+  curriculumMeta!: Table<CurriculumMetaRecord, string>;
+  curriculumSources!: Table<SourceFetchState, string>;
+  curriculumPendingUpdates!: Table<CurriculumChangeItem, string>;
+  curriculumUpdateHistory!: Table<CurriculumUpdateHistoryRecord, string>;
+  chapterIdMappings!: Table<ChapterIdMappingRecord, string>;
 
   constructor(dbName = "study_arc_db") {
     super(dbName);
@@ -236,6 +295,114 @@ export class StudyArcDatabase extends Dexie {
             if (typeof p.longestStreakDays !== "number") {
               p.longestStreakDays = p.streakDays ?? 0;
             }
+          });
+      });
+
+    this.version(5)
+      .stores({
+        subjects: "&id, code, academicYear, order",
+        chapters: "&id, subjectId, status, academicYear, order",
+        missions: "&id, chapterId, subjectId, key, completed",
+        studySessions: "&id, subjectId, chapterId, completedAt",
+        progress: "&id",
+        studyTasks: "&id, subjectId, chapterId, plannedDate, status, priority",
+        revisionItems: "&id, subjectId, chapterId, nextDueDate, status",
+        xpTransactions: "&id, &sourceKey, sourceType, createdAt",
+        practiceLogs: "&id, subjectId, chapterId, recordedAt",
+        studentProfile: "&id",
+        progressionPolicy: "&id",
+        academicProgressionHistory: "&id, toLevel, achievedAt",
+        exams: "&id, subjectId, examDate, createdAt",
+        chapterDependencies: "&id, chapterId, prerequisiteChapterId, verified, updatedAt",
+        prerequisiteUnlocks: "&id, chapterId, prerequisiteChapterId, method, unlockedAt",
+        questions: "&id, subjectId, chapterId, topic, category, difficulty, sourceType, bookmarked, createdAt",
+        questionAttempts: "&id, questionId, subjectId, chapterId, assessmentId, isCorrect, attemptedAt",
+        assessments: "&id, mode, subjectId, chapterId, targetLevel, prerequisiteChapterId, createdAt",
+        assessmentResults: "&id, assessmentId, mode, subjectId, chapterId, targetLevel, passed, completedAt",
+        mistakes: "&id, subjectId, chapterId, questionId, category, corrected, createdAt",
+        scheduleRecommendations: "&id, status, createdAt",
+      })
+      .upgrade(async (tx) => {
+        const profileTable = tx.table<StudentProfileRecord>("studentProfile");
+        const existingProfile = await profileTable.get("main");
+        if (!existingProfile) {
+          const prefs = typeof localStorage !== "undefined" ? loadPreferences() : null;
+          await profileTable.put(
+            createDefaultStudentProfile(prefs?.dailyGoalMinutes ?? 120)
+          );
+        }
+
+        const policyTable = tx.table<AcademicProgressionPolicyRecord>("progressionPolicy");
+        const existingPolicy = await policyTable.get("default");
+        if (!existingPolicy) {
+          await policyTable.put(createDefaultProgressionPolicy());
+        }
+
+        const qTable = tx.table<QuestionRecord>("questions");
+        if ((await qTable.count()) === 0) {
+          await qTable.bulkPut(STARTER_LOCAL_QUESTIONS);
+        }
+
+        const [chapters, existingDeps] = await Promise.all([
+          tx.table<ChapterRecord>("chapters").toArray(),
+          tx.table<ChapterDependencyRecord>("chapterDependencies").toArray(),
+        ]);
+        const suggested = suggestVerifiedDependenciesForChapters(chapters, existingDeps);
+        if (suggested.length > 0) {
+          await tx.table<ChapterDependencyRecord>("chapterDependencies").bulkPut(suggested);
+        }
+
+        await tx
+          .table<ProgressRecord>("progress")
+          .toCollection()
+          .modify((p) => {
+            p.schemaVersion = 5;
+          });
+      });
+
+    this.version(6)
+      .stores({
+        subjects: "&id, code, academicYear, order",
+        chapters: "&id, subjectId, status, academicYear, order, canonicalKey, archived",
+        missions: "&id, chapterId, subjectId, key, completed",
+        studySessions: "&id, subjectId, chapterId, completedAt",
+        progress: "&id",
+        studyTasks: "&id, subjectId, chapterId, plannedDate, status, priority",
+        revisionItems: "&id, subjectId, chapterId, nextDueDate, status",
+        xpTransactions: "&id, &sourceKey, sourceType, createdAt",
+        practiceLogs: "&id, subjectId, chapterId, recordedAt",
+        studentProfile: "&id",
+        progressionPolicy: "&id",
+        academicProgressionHistory: "&id, toLevel, achievedAt",
+        exams: "&id, subjectId, examDate, createdAt",
+        chapterDependencies: "&id, chapterId, prerequisiteChapterId, verified, updatedAt",
+        prerequisiteUnlocks: "&id, chapterId, prerequisiteChapterId, method, unlockedAt",
+        questions: "&id, subjectId, chapterId, topic, category, difficulty, sourceType, bookmarked, createdAt",
+        questionAttempts: "&id, questionId, subjectId, chapterId, assessmentId, isCorrect, attemptedAt",
+        assessments: "&id, mode, subjectId, chapterId, targetLevel, prerequisiteChapterId, createdAt",
+        assessmentResults: "&id, assessmentId, mode, subjectId, chapterId, targetLevel, passed, completedAt",
+        mistakes: "&id, subjectId, chapterId, questionId, category, corrected, createdAt",
+        scheduleRecommendations: "&id, status, createdAt",
+        curriculumMeta: "&id",
+        curriculumSources: "&sourceId, subjectId, status",
+        curriculumPendingUpdates: "&id, subjectId, category, status, detectedAt",
+        curriculumUpdateHistory: "&id, manifestVersion, changeId, subjectId, status, recordedAt",
+        chapterIdMappings: "&id, subjectId, oldChapterId, newChapterId, canonicalKey, mappedAt",
+      })
+      .upgrade(async (tx) => {
+        const metaTable = tx.table<CurriculumMetaRecord>("curriculumMeta");
+        if (!(await metaTable.get("main"))) {
+          await metaTable.put(createInitialCurriculumMeta());
+        }
+        const sourcesTable = tx.table<SourceFetchState>("curriculumSources");
+        if ((await sourcesTable.count()) === 0) {
+          await sourcesTable.bulkPut(createInitialSourceFetchStates());
+        }
+        await tx
+          .table<ProgressRecord>("progress")
+          .toCollection()
+          .modify((p) => {
+            p.schemaVersion = 6;
           });
       });
   }
@@ -387,7 +554,7 @@ function createEmptyProgressRecord(): ProgressRecord {
     streakDays: 0,
     longestStreakDays: 0,
     lastStudyDate: null,
-    schemaVersion: 4,
+    schemaVersion: 6,
     activities: [],
     updatedAt: new Date().toISOString(),
   };
@@ -508,18 +675,45 @@ export function initializeStudyDatabase(targetDb: StudyArcDatabase = db): Promis
     await targetDb.open();
     const existingSubjects = await targetDb.subjects.count();
     if (existingSubjects > 0) {
-      // Ensure main progress record exists even if interrupted previously
-      const prog = await targetDb.progress.get("main");
+      // Ensure main progress & Phase 4 defaults exist even if interrupted previously
+      const [prog, existingProfile, existingPolicy, questionCount, currMeta, currSourcesCount] =
+        await Promise.all([
+          targetDb.progress.get("main"),
+          targetDb.studentProfile.get("main"),
+          targetDb.progressionPolicy.get("default"),
+          targetDb.questions.count(),
+          targetDb.curriculumMeta.get("main"),
+          targetDb.curriculumSources.count(),
+        ]);
       if (!prog) {
         await targetDb.progress.put(createEmptyProgressRecord());
-      } else if ((prog.schemaVersion ?? 0) < 4) {
+      } else if ((prog.schemaVersion ?? 0) < 6) {
         await targetDb.progress.put({
           ...prog,
-          schemaVersion: 4,
+          schemaVersion: 6,
           longestStreakDays: prog.longestStreakDays ?? prog.streakDays ?? 0,
           updatedAt: new Date().toISOString(),
         });
       }
+      if (!existingProfile) {
+        const prefs = loadPreferences();
+        await targetDb.studentProfile.put(
+          createDefaultStudentProfile(prefs.dailyGoalMinutes || 120)
+        );
+      }
+      if (!existingPolicy) {
+        await targetDb.progressionPolicy.put(createDefaultProgressionPolicy());
+      }
+      if (questionCount === 0) {
+        await targetDb.questions.bulkPut(STARTER_LOCAL_QUESTIONS);
+      }
+      if (!currMeta) {
+        await targetDb.curriculumMeta.put(createInitialCurriculumMeta());
+      }
+      if (currSourcesCount === 0) {
+        await targetDb.curriculumSources.bulkPut(createInitialSourceFetchStates());
+      }
+
       await reconcileStudySessionsInDb(targetDb);
       await targetDb.transaction(
         "rw",
@@ -588,7 +782,7 @@ export function initializeStudyDatabase(targetDb: StudyArcDatabase = db): Promis
           streakDays: Math.max(0, Number(legacyData.streakDays) || 0),
           longestStreakDays: Math.max(0, Number(legacyData.streakDays) || 0),
           lastStudyDate: legacyData.lastStudyDate ?? null,
-          schemaVersion: 4,
+          schemaVersion: 6,
           activities: Array.isArray(legacyData.activities) ? legacyData.activities.slice(0, 40) : [],
           updatedAt: new Date().toISOString(),
         }
@@ -600,6 +794,7 @@ export function initializeStudyDatabase(targetDb: StudyArcDatabase = db): Promis
         )
       : [];
     const initialSessions = reconcileStudySessions(placeholders, rawInitialSessions);
+    const prefsForInit = loadPreferences();
 
     await targetDb.transaction(
       "rw",
@@ -610,6 +805,11 @@ export function initializeStudyDatabase(targetDb: StudyArcDatabase = db): Promis
         targetDb.studySessions,
         targetDb.progress,
         targetDb.xpTransactions,
+        targetDb.studentProfile,
+        targetDb.progressionPolicy,
+        targetDb.questions,
+        targetDb.curriculumMeta,
+        targetDb.curriculumSources,
       ],
       async () => {
         await targetDb.subjects.bulkPut(SUBJECTS);
@@ -630,6 +830,13 @@ export function initializeStudyDatabase(targetDb: StudyArcDatabase = db): Promis
             createdAt: new Date().toISOString(),
           });
         }
+        await targetDb.studentProfile.put(
+          createDefaultStudentProfile(prefsForInit.dailyGoalMinutes || 120)
+        );
+        await targetDb.progressionPolicy.put(createDefaultProgressionPolicy());
+        await targetDb.questions.bulkPut(STARTER_LOCAL_QUESTIONS);
+        await targetDb.curriculumMeta.put(createInitialCurriculumMeta());
+        await targetDb.curriculumSources.bulkPut(createInitialSourceFetchStates());
       }
     );
   };
@@ -687,6 +894,7 @@ export async function createChapter(
         ? input.keyTopics
         : ["User-defined chapter"],
     isPlaceholder: false,
+    originType: "user_added",
     academicYear: ACADEMIC_YEAR,
     order: maxOrder + 1,
     updatedAt: new Date().toISOString(),
@@ -776,10 +984,18 @@ export async function deleteChapter(
       targetDb.studySessions,
       targetDb.studyTasks,
       targetDb.revisionItems,
+      targetDb.chapterDependencies,
+      targetDb.prerequisiteUnlocks,
     ],
     async () => {
       await targetDb.chapters.delete(chapterId);
       await targetDb.missions.where("chapterId").equals(chapterId).delete();
+      await targetDb.chapterDependencies
+        .filter((d) => d.chapterId === chapterId || d.prerequisiteChapterId === chapterId)
+        .delete();
+      await targetDb.prerequisiteUnlocks
+        .filter((u) => u.chapterId === chapterId || u.prerequisiteChapterId === chapterId)
+        .delete();
 
       const [affectedSessions, affectedTasks, affectedRevisions] = await Promise.all([
         targetDb.studySessions.where("chapterId").equals(chapterId).toArray(),
@@ -1344,6 +1560,7 @@ export async function completeRevisionItem(
     revisionId: string;
     completedDateIso?: string;
     notes?: string;
+    understood?: boolean;
   },
   targetDb: StudyArcDatabase = db
 ): Promise<{ item?: RevisionItemRecord; xpAwarded: number }> {
@@ -1358,11 +1575,21 @@ export async function completeRevisionItem(
       if (!current || current.status === "completed_cycle") return;
 
       const completedCycleNumber = current.cycleIndex + 1;
-      updated = advanceRevisionOnCompletion({
+      const baseUpdated = advanceRevisionOnCompletion({
         item: current,
         completedDateIso: params.completedDateIso,
         notes: params.notes,
       });
+      if (params.understood !== undefined && baseUpdated.history.length > 0) {
+        baseUpdated.history[0] = {
+          ...baseUpdated.history[0],
+          understood: params.understood,
+        };
+      }
+      updated = {
+        ...baseUpdated,
+        understood: params.understood ?? baseUpdated.understood ?? null,
+      };
       await targetDb.revisionItems.put(updated);
 
       const subj = getSubjectById(current.subjectId);
@@ -1446,6 +1673,578 @@ export async function logChapterPractice(
   );
 }
 
+// ============================================================
+// PHASE 4 — ADAPTIVE LEARNING OS REPOSITORY OPERATIONS
+// ============================================================
+
+export async function updateStudentProfile(
+  patch: Partial<Omit<StudentProfileRecord, "id" | "createdAt">>,
+  targetDb: StudyArcDatabase = db
+): Promise<StudentProfileRecord> {
+  return targetDb.transaction("rw", [targetDb.studentProfile], async () => {
+    const current =
+      (await targetDb.studentProfile.get("main")) ?? createDefaultStudentProfile();
+    const updated: StudentProfileRecord = {
+      ...current,
+      ...patch,
+      id: "main",
+      name:
+        patch.name !== undefined ? patch.name.trim() || current.name : current.name,
+      dailyAvailableMinutes:
+        typeof patch.dailyAvailableMinutes === "number" &&
+        Number.isFinite(patch.dailyAvailableMinutes)
+          ? Math.max(20, Math.min(480, Math.round(patch.dailyAvailableMinutes)))
+          : current.dailyAvailableMinutes,
+      updatedAt: new Date().toISOString(),
+    };
+    await targetDb.studentProfile.put(updated);
+    return updated;
+  });
+}
+
+export async function updateProgressionPolicy(
+  levels: AcademicProgressionPolicyRecord["levels"],
+  targetDb: StudyArcDatabase = db
+): Promise<AcademicProgressionPolicyRecord> {
+  return targetDb.transaction("rw", [targetDb.progressionPolicy], async () => {
+    const current =
+      (await targetDb.progressionPolicy.get("default")) ??
+      createDefaultProgressionPolicy();
+    const updated: AcademicProgressionPolicyRecord = {
+      id: "default",
+      version: current.version + 1,
+      updatedAt: new Date().toISOString(),
+      levels: [...levels].sort((a, b) => a.level - b.level),
+    };
+    await targetDb.progressionPolicy.put(updated);
+    return updated;
+  });
+}
+
+export async function recordProgressionTransitionIfChanged(
+  params: {
+    currentLevel: AcademicLevelNumber;
+    currentTitle: AcademicLevelTitle;
+    syllabusCompletionPercent: number;
+    demonstratedMasteryPercent: number | null;
+    trigger: AcademicProgressionHistoryRecord["trigger"];
+  },
+  targetDb: StudyArcDatabase = db
+): Promise<AcademicProgressionHistoryRecord | null> {
+  return targetDb.transaction("rw", [targetDb.academicProgressionHistory], async () => {
+    const existing = await targetDb.academicProgressionHistory
+      .orderBy("achievedAt")
+      .reverse()
+      .toArray();
+    const lastLevel: AcademicLevelNumber = existing[0]?.toLevel ?? 1;
+    if (params.currentLevel <= lastLevel && existing.length > 0) {
+      return null;
+    }
+    if (params.currentLevel === 1 && existing.length === 0) {
+      return null;
+    }
+    const record: AcademicProgressionHistoryRecord = {
+      id: nextUniqueTxId("prog"),
+      fromLevel: lastLevel,
+      toLevel: params.currentLevel,
+      toTitle: params.currentTitle,
+      syllabusCompletionPercent: params.syllabusCompletionPercent,
+      demonstratedMasteryPercent: params.demonstratedMasteryPercent,
+      trigger: params.trigger,
+      achievedAt: new Date().toISOString(),
+    };
+    await targetDb.academicProgressionHistory.put(record);
+    return record;
+  });
+}
+
+export async function createExamEvent(
+  input: {
+    title: string;
+    subjectId: SubjectId | "all";
+    examDate: string;
+    targetChapterIds?: string[];
+    notes?: string;
+  },
+  targetDb: StudyArcDatabase = db
+): Promise<ExamEventRecord> {
+  const title = input.title.trim();
+  if (!title) throw new Error("Exam title is required.");
+  if (!isValidIsoCalendarDate(input.examDate)) {
+    throw new Error("Please select a valid calendar date for the exam.");
+  }
+  const now = new Date().toISOString();
+  const exam: ExamEventRecord = {
+    id: nextUniqueTxId("exam"),
+    title,
+    subjectId: input.subjectId,
+    examDate: input.examDate.trim(),
+    targetChapterIds: input.targetChapterIds ?? [],
+    notes: input.notes?.trim() ?? "",
+    createdAt: now,
+    updatedAt: now,
+  };
+  await targetDb.exams.put(exam);
+  return exam;
+}
+
+export async function deleteExamEvent(
+  examId: string,
+  targetDb: StudyArcDatabase = db
+): Promise<void> {
+  await targetDb.exams.delete(examId);
+}
+
+export async function addChapterDependency(
+  input: {
+    chapterId: string;
+    prerequisiteChapterId: string;
+    requiredConcept: string;
+    strength: DependencyStrength;
+    minDiagnosticPercent?: number;
+    reason: string;
+    verified: boolean;
+    sourceLabel?: string;
+  },
+  targetDb: StudyArcDatabase = db
+): Promise<ChapterDependencyRecord> {
+  return targetDb.transaction(
+    "rw",
+    [targetDb.chapters, targetDb.chapterDependencies],
+    async () => {
+      const [chapter, prereq, existing] = await Promise.all([
+        targetDb.chapters.get(input.chapterId),
+        targetDb.chapters.get(input.prerequisiteChapterId),
+        targetDb.chapterDependencies.toArray(),
+      ]);
+      if (!chapter || !prereq) {
+        throw new Error("Both target chapter and prerequisite chapter must exist.");
+      }
+      if (wouldCreateDependencyCycle(existing, input.chapterId, input.prerequisiteChapterId)) {
+        throw new Error(
+          "Cannot add dependency because it would create a circular prerequisite loop."
+        );
+      }
+      const duplicate = existing.find(
+        (d) =>
+          d.chapterId === input.chapterId &&
+          d.prerequisiteChapterId === input.prerequisiteChapterId
+      );
+      const now = new Date().toISOString();
+      const record: ChapterDependencyRecord = {
+        id: duplicate?.id ?? nextUniqueTxId("dep"),
+        chapterId: input.chapterId,
+        prerequisiteChapterId: input.prerequisiteChapterId,
+        requiredConcept: input.requiredConcept.trim() || prereq.title,
+        strength: input.strength,
+        minDiagnosticPercent: Math.max(
+          40,
+          Math.min(90, Math.round(input.minDiagnosticPercent ?? 60))
+        ),
+        reason:
+          input.reason.trim() ||
+          `Foundational concepts from ${prereq.title} support ${chapter.title}.`,
+        verified: Boolean(input.verified),
+        sourceLabel:
+          input.sourceLabel?.trim() ||
+          (input.verified ? "User-verified curriculum rule" : "Draft unverified rule"),
+        createdAt: duplicate?.createdAt ?? now,
+        updatedAt: now,
+      };
+      await targetDb.chapterDependencies.put(record);
+      return record;
+    }
+  );
+}
+
+export async function deleteChapterDependency(
+  dependencyId: string,
+  targetDb: StudyArcDatabase = db
+): Promise<void> {
+  await targetDb.chapterDependencies.delete(dependencyId);
+}
+
+export async function syncSuggestedDependencies(
+  targetDb: StudyArcDatabase = db
+): Promise<ChapterDependencyRecord[]> {
+  return targetDb.transaction(
+    "rw",
+    [targetDb.chapters, targetDb.chapterDependencies],
+    async () => {
+      const [chapters, existing] = await Promise.all([
+        targetDb.chapters.toArray(),
+        targetDb.chapterDependencies.toArray(),
+      ]);
+      const created = suggestVerifiedDependenciesForChapters(chapters, existing);
+      if (created.length > 0) {
+        await targetDb.chapterDependencies.bulkPut(created);
+      }
+      return created;
+    }
+  );
+}
+
+export async function recordPrerequisiteUnlock(
+  input: {
+    chapterId: string;
+    prerequisiteChapterId: string;
+    method: PrerequisiteUnlockRecord["method"];
+    scorePercent?: number;
+    weakConcepts?: string[];
+    warningAcknowledged?: boolean;
+  },
+  targetDb: StudyArcDatabase = db
+): Promise<{ unlock: PrerequisiteUnlockRecord; xpAwarded: number }> {
+  let unlock!: PrerequisiteUnlockRecord;
+  let xpAwarded = 0;
+
+  await targetDb.transaction(
+    "rw",
+    [
+      targetDb.chapters,
+      targetDb.prerequisiteUnlocks,
+      targetDb.xpTransactions,
+      targetDb.progress,
+    ],
+    async () => {
+      const now = new Date().toISOString();
+      unlock = {
+        id: nextUniqueTxId("unlock"),
+        chapterId: input.chapterId,
+        prerequisiteChapterId: input.prerequisiteChapterId,
+        method: input.method,
+        scorePercent: input.scorePercent,
+        weakConcepts: input.weakConcepts,
+        warningAcknowledged: input.warningAcknowledged,
+        unlockedAt: now,
+      };
+      await targetDb.prerequisiteUnlocks.put(unlock);
+
+      if (input.method === "diagnostic") {
+        const targetCh = await targetDb.chapters.get(input.chapterId);
+        const res = await grantUniqueXpInTx(targetDb, {
+          sourceKey: `diag:${input.chapterId}:${input.prerequisiteChapterId}`,
+          sourceType: "diagnostic_pass",
+          amount: REWARD_RULES.diagnosticPassXp,
+          label: "Prerequisite Diagnostic Passed",
+          detail: targetCh ? `Unlocked ${targetCh.title}` : input.chapterId,
+          timestamp: now,
+        });
+        xpAwarded = res.amount;
+      }
+    }
+  );
+
+  return { unlock, xpAwarded };
+}
+
+export async function saveQuestionsToBank(
+  questions: QuestionRecord[],
+  targetDb: StudyArcDatabase = db
+): Promise<void> {
+  if (questions.length === 0) return;
+  await targetDb.questions.bulkPut(questions);
+}
+
+export async function createManualQuestion(
+  input: {
+    subjectId: SubjectId;
+    chapterId: string;
+    chapterTitle: string;
+    topic: string;
+    category: QuestionCategory;
+    difficulty: QuestionDifficulty;
+    marks: number;
+    prompt: string;
+    options?: string[];
+    correctOptionIndex?: number;
+    correctAnswerText: string;
+    markingScheme: string[];
+    explanation: string;
+    conceptTags?: string[];
+    sourceType?: QuestionRecord["sourceType"];
+    sourceNote?: string;
+    pyqYearLabel?: string;
+  },
+  targetDb: StudyArcDatabase = db
+): Promise<QuestionRecord> {
+  const now = new Date().toISOString();
+  const isVerifiedPyq = input.sourceType === "verified_pyq";
+  const record: QuestionRecord = {
+    id: nextUniqueTxId("q-manual"),
+    subjectId: input.subjectId,
+    chapterId: input.chapterId,
+    chapterTitle: input.chapterTitle,
+    topic: input.topic.trim() || input.chapterTitle,
+    category: input.category,
+    difficulty: input.difficulty,
+    marks: Math.max(1, Math.min(10, Math.round(input.marks || 1))),
+    prompt: input.prompt.trim(),
+    options:
+      Array.isArray(input.options) && input.options.filter((o) => o.trim()).length >= 2
+        ? input.options.map((o) => o.trim())
+        : undefined,
+    correctOptionIndex:
+      typeof input.correctOptionIndex === "number" ? input.correctOptionIndex : undefined,
+    correctAnswerText: input.correctAnswerText.trim(),
+    markingScheme:
+      input.markingScheme.filter((s) => s.trim()).length > 0
+        ? input.markingScheme.filter((s) => s.trim())
+        : [input.explanation.trim() || input.correctAnswerText.trim()],
+    explanation: input.explanation.trim() || input.correctAnswerText.trim(),
+    conceptTags:
+      input.conceptTags && input.conceptTags.length > 0
+        ? input.conceptTags
+        : [input.topic.trim() || input.chapterTitle],
+    sourceType: isVerifiedPyq ? "verified_pyq" : "manual_local",
+    sourceNote: isVerifiedPyq
+      ? input.sourceNote?.trim() || "User-entered CBSE PYQ"
+      : input.sourceNote?.trim() || "Manual Question Bank Entry",
+    pyqYearLabel: isVerifiedPyq ? input.pyqYearLabel?.trim() : undefined,
+    bookmarked: false,
+    createdAt: now,
+    updatedAt: now,
+  };
+  await targetDb.questions.put(record);
+  return record;
+}
+
+export async function toggleQuestionBookmark(
+  questionId: string,
+  targetDb: StudyArcDatabase = db
+): Promise<boolean> {
+  return targetDb.transaction("rw", [targetDb.questions], async () => {
+    const q = await targetDb.questions.get(questionId);
+    if (!q) return false;
+    const next = !q.bookmarked;
+    await targetDb.questions.put({
+      ...q,
+      bookmarked: next,
+      updatedAt: new Date().toISOString(),
+    });
+    return next;
+  });
+}
+
+export async function saveAssessmentOutcome(
+  params: {
+    assessment: AssessmentRecord;
+    attempts: QuestionAttemptRecord[];
+    result: AssessmentResultRecord;
+    mistakes: MistakeRecord[];
+  },
+  targetDb: StudyArcDatabase = db
+): Promise<{
+  xpAwarded: number;
+  unlockRecorded?: PrerequisiteUnlockRecord;
+}> {
+  let xpAwarded = 0;
+  let unlockRecorded: PrerequisiteUnlockRecord | undefined;
+
+  await targetDb.transaction(
+    "rw",
+    [
+      targetDb.assessments,
+      targetDb.assessmentResults,
+      targetDb.questionAttempts,
+      targetDb.mistakes,
+      targetDb.prerequisiteUnlocks,
+      targetDb.xpTransactions,
+      targetDb.progress,
+      targetDb.chapters,
+    ],
+    async () => {
+      const completedAt = params.result.completedAt || new Date().toISOString();
+      await targetDb.assessments.put({
+        ...params.assessment,
+        status: "completed",
+        completedAt,
+      });
+      await targetDb.assessmentResults.put(params.result);
+      if (params.attempts.length > 0) {
+        await targetDb.questionAttempts.bulkPut(params.attempts);
+      }
+      if (params.mistakes.length > 0) {
+        await targetDb.mistakes.bulkPut(params.mistakes);
+      }
+
+      const practiceXp = Math.min(
+        80,
+        params.result.correctCount * REWARD_RULES.questionPracticeCorrectXp
+      );
+      if (practiceXp > 0) {
+        const res = await grantUniqueXpInTx(targetDb, {
+          sourceKey: `assess_xp:${params.assessment.id}`,
+          sourceType: "question_practice",
+          amount: practiceXp,
+          label: `Question Forge · ${params.assessment.title}`,
+          detail: `${params.result.correctCount}/${params.result.totalQuestions} correct (${params.result.scorePercent}%)`,
+          timestamp: completedAt,
+        });
+        xpAwarded += res.amount;
+      }
+
+      if (
+        params.assessment.mode === "diagnostic" &&
+        params.result.passed &&
+        params.assessment.targetChapterId &&
+        params.assessment.prerequisiteChapterId
+      ) {
+        unlockRecorded = {
+          id: nextUniqueTxId("unlock"),
+          chapterId: params.assessment.targetChapterId,
+          prerequisiteChapterId: params.assessment.prerequisiteChapterId,
+          method: "diagnostic",
+          scorePercent: params.result.scorePercent,
+          weakConcepts: params.result.weakTopics,
+          unlockedAt: completedAt,
+        };
+        await targetDb.prerequisiteUnlocks.put(unlockRecorded);
+        const targetCh = await targetDb.chapters.get(params.assessment.targetChapterId);
+        const diagRes = await grantUniqueXpInTx(targetDb, {
+          sourceKey: `diag:${params.assessment.targetChapterId}:${params.assessment.prerequisiteChapterId}`,
+          sourceType: "diagnostic_pass",
+          amount: REWARD_RULES.diagnosticPassXp,
+          label: "Prerequisite Diagnostic Passed",
+          detail: targetCh
+            ? `Unlocked ${targetCh.title} (${params.result.scorePercent}%)`
+            : `${params.result.scorePercent}%`,
+          timestamp: completedAt,
+        });
+        xpAwarded += diagRes.amount;
+      }
+
+      if (
+        params.assessment.mode === "level_assessment" &&
+        params.result.passed &&
+        params.assessment.targetLevel
+      ) {
+        const lvlRes = await grantUniqueXpInTx(targetDb, {
+          sourceKey: `level_assess:${params.assessment.targetLevel}`,
+          sourceType: "level_assessment_pass",
+          amount: REWARD_RULES.levelAssessmentPassXp,
+          label: `Academic Level ${params.assessment.targetLevel} Assessment Passed`,
+          detail: `${params.result.scorePercent}% score`,
+          timestamp: completedAt,
+        });
+        xpAwarded += lvlRes.amount;
+      }
+    }
+  );
+
+  return { xpAwarded, unlockRecorded };
+}
+
+export async function markMistakeCorrected(
+  mistakeId: string,
+  corrected: boolean,
+  targetDb: StudyArcDatabase = db
+): Promise<MistakeRecord | undefined> {
+  return targetDb.transaction("rw", [targetDb.mistakes], async () => {
+    const m = await targetDb.mistakes.get(mistakeId);
+    if (!m) return undefined;
+    const updated: MistakeRecord = {
+      ...m,
+      corrected,
+      correctedAt: corrected ? new Date().toISOString() : null,
+    };
+    await targetDb.mistakes.put(updated);
+    return updated;
+  });
+}
+
+export async function saveScheduleRecommendation(
+  rec: ScheduleRecommendationRecord,
+  targetDb: StudyArcDatabase = db
+): Promise<void> {
+  await targetDb.scheduleRecommendations.put(rec);
+}
+
+export async function approveScheduleRecommendationBlocks(
+  params: {
+    recommendationId: string;
+    acceptedBlocks: ProposedScheduleBlock[];
+    source: "ai_planner" | "rule_planner";
+  },
+  targetDb: StudyArcDatabase = db
+): Promise<StudyTaskRecord[]> {
+  const created: StudyTaskRecord[] = [];
+  const now = new Date().toISOString();
+
+  await targetDb.transaction(
+    "rw",
+    [targetDb.studyTasks, targetDb.chapters, targetDb.scheduleRecommendations],
+    async () => {
+      const existingTasks = await targetDb.studyTasks.toArray();
+      const existingKeys = new Set(
+        existingTasks.map(
+          (t) => `${t.plannedDate}::${t.chapterId}::${t.title.trim().toLowerCase()}`
+        )
+      );
+
+      for (const blk of params.acceptedBlocks) {
+        const key = `${blk.plannedDate}::${blk.chapterId}::${blk.title.trim().toLowerCase()}`;
+        if (existingKeys.has(key)) continue;
+        existingKeys.add(key);
+
+        const ch = await targetDb.chapters.get(blk.chapterId);
+        const linked = Boolean(ch && ch.subjectId === blk.subjectId);
+        const task: StudyTaskRecord = {
+          id: nextUniqueTxId("task"),
+          title: blk.title.trim() || blk.chapterTitle,
+          subjectId: blk.subjectId,
+          chapterId: linked && ch ? ch.id : UNAVAILABLE_CHAPTER_ID,
+          chapterTitle: linked && ch ? ch.title : blk.chapterTitle,
+          chapterReferenceStatus: linked ? "linked" : "unavailable",
+          topic: blk.topic,
+          taskType: blk.taskType,
+          plannedDate: isValidIsoCalendarDate(blk.plannedDate)
+            ? blk.plannedDate
+            : getTodayIso(),
+          plannedMinutes: sanitizePlannedMinutes(blk.plannedMinutes, 30),
+          priority: blk.priority,
+          recommendedQuestionCount: blk.recommendedQuestionCount,
+          difficulty: blk.difficulty,
+          reason: blk.reason,
+          completionCriteria: blk.completionCriteria,
+          source: params.source,
+          status: "pending",
+          notes: `${blk.reason} Target: ${blk.completionCriteria}`,
+          completedAt: null,
+          createdAt: now,
+          updatedAt: now,
+        };
+        created.push(task);
+      }
+
+      if (created.length > 0) {
+        await targetDb.studyTasks.bulkPut(created);
+      }
+
+      const rec = await targetDb.scheduleRecommendations.get(params.recommendationId);
+      if (rec) {
+        await targetDb.scheduleRecommendations.put({
+          ...rec,
+          status: "applied",
+          updatedAt: now,
+        });
+      }
+    }
+  );
+
+  return created;
+}
+
+export async function dismissScheduleRecommendation(
+  recommendationId: string,
+  targetDb: StudyArcDatabase = db
+): Promise<void> {
+  await targetDb.scheduleRecommendations.update(recommendationId, {
+    status: "dismissed",
+    updatedAt: new Date().toISOString(),
+  });
+}
+
 export async function resetDatabaseToCleanPlaceholders(
   targetDb: StudyArcDatabase = db
 ): Promise<void> {
@@ -1454,6 +2253,7 @@ export async function resetDatabaseToCleanPlaceholders(
   for (const ch of placeholders) {
     missions.push(...createMissionsForChapter(ch));
   }
+  const prefs = loadPreferences();
 
   await targetDb.transaction(
     "rw",
@@ -1467,6 +2267,23 @@ export async function resetDatabaseToCleanPlaceholders(
       targetDb.revisionItems,
       targetDb.xpTransactions,
       targetDb.practiceLogs,
+      targetDb.studentProfile,
+      targetDb.progressionPolicy,
+      targetDb.academicProgressionHistory,
+      targetDb.exams,
+      targetDb.chapterDependencies,
+      targetDb.prerequisiteUnlocks,
+      targetDb.questions,
+      targetDb.questionAttempts,
+      targetDb.assessments,
+      targetDb.assessmentResults,
+      targetDb.mistakes,
+      targetDb.scheduleRecommendations,
+      targetDb.curriculumMeta,
+      targetDb.curriculumSources,
+      targetDb.curriculumPendingUpdates,
+      targetDb.curriculumUpdateHistory,
+      targetDb.chapterIdMappings,
     ],
     async () => {
       await Promise.all([
@@ -1479,12 +2296,36 @@ export async function resetDatabaseToCleanPlaceholders(
         targetDb.revisionItems.clear(),
         targetDb.xpTransactions.clear(),
         targetDb.practiceLogs.clear(),
+        targetDb.studentProfile.clear(),
+        targetDb.progressionPolicy.clear(),
+        targetDb.academicProgressionHistory.clear(),
+        targetDb.exams.clear(),
+        targetDb.chapterDependencies.clear(),
+        targetDb.prerequisiteUnlocks.clear(),
+        targetDb.questions.clear(),
+        targetDb.questionAttempts.clear(),
+        targetDb.assessments.clear(),
+        targetDb.assessmentResults.clear(),
+        targetDb.mistakes.clear(),
+        targetDb.scheduleRecommendations.clear(),
+        targetDb.curriculumMeta.clear(),
+        targetDb.curriculumSources.clear(),
+        targetDb.curriculumPendingUpdates.clear(),
+        targetDb.curriculumUpdateHistory.clear(),
+        targetDb.chapterIdMappings.clear(),
       ]);
 
       await targetDb.subjects.bulkPut(SUBJECTS);
       await targetDb.chapters.bulkPut(placeholders);
       await targetDb.missions.bulkPut(missions);
       await targetDb.progress.put(createEmptyProgressRecord());
+      await targetDb.studentProfile.put(
+        createDefaultStudentProfile(prefs.dailyGoalMinutes || 120)
+      );
+      await targetDb.progressionPolicy.put(createDefaultProgressionPolicy());
+      await targetDb.questions.bulkPut(STARTER_LOCAL_QUESTIONS);
+      await targetDb.curriculumMeta.put(createInitialCurriculumMeta());
+      await targetDb.curriculumSources.bulkPut(createInitialSourceFetchStates());
     }
   );
 }
@@ -1503,6 +2344,23 @@ export async function exportBackupData(
     revisionItems,
     xpTransactions,
     practiceLogs,
+    studentProfile,
+    progressionPolicy,
+    academicProgressionHistory,
+    exams,
+    chapterDependencies,
+    prerequisiteUnlocks,
+    questions,
+    questionAttempts,
+    assessments,
+    assessmentResults,
+    mistakes,
+    scheduleRecommendations,
+    curriculumMeta,
+    curriculumSources,
+    curriculumPendingUpdates,
+    curriculumUpdateHistory,
+    chapterIdMappings,
   ] = await Promise.all([
     targetDb.subjects.orderBy("order").toArray(),
     targetDb.chapters.toArray(),
@@ -1513,14 +2371,31 @@ export async function exportBackupData(
     targetDb.revisionItems.toArray(),
     targetDb.xpTransactions.toArray(),
     targetDb.practiceLogs.toArray(),
+    targetDb.studentProfile.get("main"),
+    targetDb.progressionPolicy.get("default"),
+    targetDb.academicProgressionHistory.toArray(),
+    targetDb.exams.toArray(),
+    targetDb.chapterDependencies.toArray(),
+    targetDb.prerequisiteUnlocks.toArray(),
+    targetDb.questions.toArray(),
+    targetDb.questionAttempts.toArray(),
+    targetDb.assessments.toArray(),
+    targetDb.assessmentResults.toArray(),
+    targetDb.mistakes.toArray(),
+    targetDb.scheduleRecommendations.toArray(),
+    targetDb.curriculumMeta.get("main"),
+    targetDb.curriculumSources.toArray(),
+    targetDb.curriculumPendingUpdates.toArray(),
+    targetDb.curriculumUpdateHistory.toArray(),
+    targetDb.chapterIdMappings.toArray(),
   ]);
 
   const reconciledSessions = reconcileStudySessions(chapters, studySessions);
 
   return {
     schema: "study-arc-backup",
-    version: 4,
-    academicYear: ACADEMIC_YEAR,
+    version: 6,
+    academicYear: curriculumMeta?.academicYear || ACADEMIC_YEAR,
     exportedAt: new Date().toISOString(),
     preferences,
     data: {
@@ -1533,6 +2408,23 @@ export async function exportBackupData(
       revisionItems,
       xpTransactions,
       practiceLogs,
+      studentProfile: studentProfile ?? null,
+      progressionPolicy: progressionPolicy ?? null,
+      academicProgressionHistory,
+      exams,
+      chapterDependencies,
+      prerequisiteUnlocks,
+      questions,
+      questionAttempts,
+      assessments,
+      assessmentResults,
+      mistakes,
+      scheduleRecommendations,
+      curriculumMeta: curriculumMeta ?? null,
+      curriculumSources,
+      curriculumPendingUpdates,
+      curriculumUpdateHistory,
+      chapterIdMappings,
     },
   };
 }
@@ -1550,7 +2442,7 @@ export function validateBackupPayload(
       error: "Invalid backup schema. Expected 'study-arc-backup'.",
     };
   }
-  if (typeof obj.version !== "number" || obj.version < 1 || obj.version > 4) {
+  if (typeof obj.version !== "number" || obj.version < 1 || obj.version > 6) {
     return {
       valid: false,
       error: "Unsupported backup version.",
@@ -1751,6 +2643,28 @@ export function validateBackupPayload(
     }
   }
 
+  const optionalArrayFields = [
+    "academicProgressionHistory",
+    "exams",
+    "chapterDependencies",
+    "prerequisiteUnlocks",
+    "questions",
+    "questionAttempts",
+    "assessments",
+    "assessmentResults",
+    "mistakes",
+    "scheduleRecommendations",
+    "curriculumSources",
+    "curriculumPendingUpdates",
+    "curriculumUpdateHistory",
+    "chapterIdMappings",
+  ] as const;
+  for (const field of optionalArrayFields) {
+    if (data[field] !== undefined && !Array.isArray(data[field])) {
+      return { valid: false, error: `Backup ${field} must be an array.` };
+    }
+  }
+
   const prog = data.progress as Record<string, unknown>;
   if (typeof prog.xp !== "number" || prog.xp < 0 || typeof prog.streakDays !== "number" || prog.streakDays < 0) {
     return { valid: false, error: "Backup progress contains invalid XP or streak values." };
@@ -1819,7 +2733,7 @@ export async function importBackupData(
   const normalizedProgress: ProgressRecord = {
     ...backup.data.progress,
     id: "main",
-    schemaVersion: 4,
+    schemaVersion: 6,
     streakDays:
       reconciledSessions.length > 0
         ? streakComputed.currentStreak
@@ -1852,6 +2766,32 @@ export async function importBackupData(
           ]
         : [];
 
+  const restoredProfile: StudentProfileRecord =
+    backup.data.studentProfile ??
+    createDefaultStudentProfile(backup.preferences?.dailyGoalMinutes || 120);
+  const restoredPolicy: AcademicProgressionPolicyRecord =
+    backup.data.progressionPolicy ?? createDefaultProgressionPolicy();
+  const restoredQuestions: QuestionRecord[] =
+    backup.data.questions && backup.data.questions.length > 0
+      ? backup.data.questions
+      : STARTER_LOCAL_QUESTIONS;
+  const restoredDeps: ChapterDependencyRecord[] = (
+    backup.data.chapterDependencies ?? []
+  ).filter(
+    (d) => chaptersById.has(d.chapterId) && chaptersById.has(d.prerequisiteChapterId)
+  );
+  const restoredUnlocks: PrerequisiteUnlockRecord[] = (
+    backup.data.prerequisiteUnlocks ?? []
+  ).filter(
+    (u) => chaptersById.has(u.chapterId) && chaptersById.has(u.prerequisiteChapterId)
+  );
+  const restoredCurriculumMeta: CurriculumMetaRecord =
+    backup.data.curriculumMeta ?? createInitialCurriculumMeta();
+  const restoredCurriculumSources: SourceFetchState[] =
+    backup.data.curriculumSources && backup.data.curriculumSources.length > 0
+      ? backup.data.curriculumSources
+      : createInitialSourceFetchStates();
+
   await targetDb.transaction(
     "rw",
     [
@@ -1864,6 +2804,23 @@ export async function importBackupData(
       targetDb.revisionItems,
       targetDb.xpTransactions,
       targetDb.practiceLogs,
+      targetDb.studentProfile,
+      targetDb.progressionPolicy,
+      targetDb.academicProgressionHistory,
+      targetDb.exams,
+      targetDb.chapterDependencies,
+      targetDb.prerequisiteUnlocks,
+      targetDb.questions,
+      targetDb.questionAttempts,
+      targetDb.assessments,
+      targetDb.assessmentResults,
+      targetDb.mistakes,
+      targetDb.scheduleRecommendations,
+      targetDb.curriculumMeta,
+      targetDb.curriculumSources,
+      targetDb.curriculumPendingUpdates,
+      targetDb.curriculumUpdateHistory,
+      targetDb.chapterIdMappings,
     ],
     async () => {
       await Promise.all([
@@ -1876,6 +2833,23 @@ export async function importBackupData(
         targetDb.revisionItems.clear(),
         targetDb.xpTransactions.clear(),
         targetDb.practiceLogs.clear(),
+        targetDb.studentProfile.clear(),
+        targetDb.progressionPolicy.clear(),
+        targetDb.academicProgressionHistory.clear(),
+        targetDb.exams.clear(),
+        targetDb.chapterDependencies.clear(),
+        targetDb.prerequisiteUnlocks.clear(),
+        targetDb.questions.clear(),
+        targetDb.questionAttempts.clear(),
+        targetDb.assessments.clear(),
+        targetDb.assessmentResults.clear(),
+        targetDb.mistakes.clear(),
+        targetDb.scheduleRecommendations.clear(),
+        targetDb.curriculumMeta.clear(),
+        targetDb.curriculumSources.clear(),
+        targetDb.curriculumPendingUpdates.clear(),
+        targetDb.curriculumUpdateHistory.clear(),
+        targetDb.chapterIdMappings.clear(),
       ]);
 
       await targetDb.subjects.bulkPut(normalizedSubjects);
@@ -1900,7 +2874,63 @@ export async function importBackupData(
       if (importedPracticeLogs.length > 0) {
         await targetDb.practiceLogs.bulkPut(importedPracticeLogs);
       }
+
       await targetDb.progress.put(normalizedProgress);
+      await targetDb.studentProfile.put(restoredProfile);
+      await targetDb.progressionPolicy.put(restoredPolicy);
+
+      if ((backup.data.academicProgressionHistory?.length ?? 0) > 0) {
+        await targetDb.academicProgressionHistory.bulkPut(
+          backup.data.academicProgressionHistory!
+        );
+      }
+      if ((backup.data.exams?.length ?? 0) > 0) {
+        await targetDb.exams.bulkPut(backup.data.exams!);
+      }
+      if (restoredDeps.length > 0) {
+        await targetDb.chapterDependencies.bulkPut(restoredDeps);
+      }
+      if (restoredUnlocks.length > 0) {
+        await targetDb.prerequisiteUnlocks.bulkPut(restoredUnlocks);
+      }
+      if (restoredQuestions.length > 0) {
+        await targetDb.questions.bulkPut(restoredQuestions);
+      }
+      if ((backup.data.questionAttempts?.length ?? 0) > 0) {
+        await targetDb.questionAttempts.bulkPut(backup.data.questionAttempts!);
+      }
+      if ((backup.data.assessments?.length ?? 0) > 0) {
+        await targetDb.assessments.bulkPut(backup.data.assessments!);
+      }
+      if ((backup.data.assessmentResults?.length ?? 0) > 0) {
+        await targetDb.assessmentResults.bulkPut(backup.data.assessmentResults!);
+      }
+      if ((backup.data.mistakes?.length ?? 0) > 0) {
+        await targetDb.mistakes.bulkPut(backup.data.mistakes!);
+      }
+      if ((backup.data.scheduleRecommendations?.length ?? 0) > 0) {
+        await targetDb.scheduleRecommendations.bulkPut(
+          backup.data.scheduleRecommendations!
+        );
+      }
+
+      await targetDb.curriculumMeta.put(restoredCurriculumMeta);
+      if (restoredCurriculumSources.length > 0) {
+        await targetDb.curriculumSources.bulkPut(restoredCurriculumSources);
+      }
+      if ((backup.data.curriculumPendingUpdates?.length ?? 0) > 0) {
+        await targetDb.curriculumPendingUpdates.bulkPut(
+          backup.data.curriculumPendingUpdates!
+        );
+      }
+      if ((backup.data.curriculumUpdateHistory?.length ?? 0) > 0) {
+        await targetDb.curriculumUpdateHistory.bulkPut(
+          backup.data.curriculumUpdateHistory!
+        );
+      }
+      if ((backup.data.chapterIdMappings?.length ?? 0) > 0) {
+        await targetDb.chapterIdMappings.bulkPut(backup.data.chapterIdMappings!);
+      }
     }
   );
 
@@ -1919,3 +2949,439 @@ export async function importBackupData(
   savePreferences(prefs);
   return prefs;
 }
+
+// ============================================================
+// PHASE 4.1 — SELF-UPDATING CBSE CURRICULUM REPOSITORY OPS
+// ============================================================
+
+export interface CurriculumSyncOutcome {
+  skippedDuplicate: boolean;
+  appliedCount: number;
+  awaitingApprovalCount: number;
+  rejectedCount: number;
+  manifestVersion: string;
+  academicYear: string;
+}
+
+export async function syncCurriculumFromManifest(
+  params: {
+    manifest: CurriculumManifest;
+    manifestUrl: string;
+    etag?: string | null;
+    force?: boolean;
+  },
+  targetDb: StudyArcDatabase = db
+): Promise<CurriculumSyncOutcome> {
+  const { manifest, manifestUrl, etag, force } = params;
+  const now = new Date().toISOString();
+  const nextWeek = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString();
+
+  return targetDb.transaction(
+    "rw",
+    [
+      targetDb.subjects,
+      targetDb.chapters,
+      targetDb.missions,
+      targetDb.studyTasks,
+      targetDb.studentProfile,
+      targetDb.chapterDependencies,
+      targetDb.curriculumMeta,
+      targetDb.curriculumSources,
+      targetDb.curriculumPendingUpdates,
+      targetDb.curriculumUpdateHistory,
+      targetDb.chapterIdMappings,
+    ],
+    async () => {
+      const [
+        meta,
+        existingChapters,
+        existingTasks,
+        existingHistory,
+        existingPending,
+        existingMappings,
+        existingDeps,
+        existingSubjects,
+        studentProfile,
+      ] = await Promise.all([
+        targetDb.curriculumMeta.get("main"),
+        targetDb.chapters.toArray(),
+        targetDb.studyTasks.toArray(),
+        targetDb.curriculumUpdateHistory.toArray(),
+        targetDb.curriculumPendingUpdates.toArray(),
+        targetDb.chapterIdMappings.toArray(),
+        targetDb.chapterDependencies.toArray(),
+        targetDb.subjects.toArray(),
+        targetDb.studentProfile.get("main"),
+      ]);
+
+      const currentMeta = meta ?? createInitialCurriculumMeta();
+      const sameVersionAndChecksum =
+        !force &&
+        currentMeta.localCurriculumVersion === manifest.manifestVersion &&
+        currentMeta.lastManifestChecksum === manifest.checksum &&
+        existingChapters.some((c) => c.originType === "official_cbse");
+
+      if (manifest.sources.length > 0) {
+        await targetDb.curriculumSources.bulkPut(manifest.sources);
+      }
+
+      if (sameVersionAndChecksum) {
+        await targetDb.curriculumMeta.put({
+          ...currentMeta,
+          latestAvailableVersion: manifest.manifestVersion,
+          connectionStatus: "connected",
+          lastCheckedAt: now,
+          nextScheduledCheckAt: nextWeek,
+          lastError: null,
+          lastManifestUrl: manifestUrl,
+          lastManifestEtag: etag ?? currentMeta.lastManifestEtag,
+        });
+        return {
+          skippedDuplicate: true,
+          appliedCount: 0,
+          awaitingApprovalCount: existingPending.length,
+          rejectedCount: 0,
+          manifestVersion: manifest.manifestVersion,
+          academicYear: manifest.academicYear,
+        };
+      }
+
+      const plan = computeCurriculumSyncPlan({
+        manifest,
+        existingChapters,
+        existingTasks,
+        existingHistory,
+        existingPending,
+        existingMappings,
+        localAcademicYear: currentMeta.academicYear,
+      });
+
+      if (plan.placeholderIdsToRemove.length > 0) {
+        await targetDb.chapters.bulkDelete(plan.placeholderIdsToRemove);
+        await targetDb.missions
+          .where("chapterId")
+          .anyOf(plan.placeholderIdsToRemove)
+          .delete();
+      }
+      if (plan.updatedChapters.length > 0) {
+        await targetDb.chapters.bulkPut(plan.updatedChapters);
+      }
+      if (plan.newMissions.length > 0) {
+        await targetDb.missions.bulkPut(plan.newMissions);
+      }
+      if (plan.pendingApprovalsToStore.length > 0) {
+        await targetDb.curriculumPendingUpdates.bulkPut(plan.pendingApprovalsToStore);
+      }
+      if (plan.historyRecordsToAppend.length > 0) {
+        await targetDb.curriculumUpdateHistory.bulkPut(plan.historyRecordsToAppend);
+      }
+      if (plan.flaggedTasksToUpdate.length > 0) {
+        await targetDb.studyTasks.bulkPut(plan.flaggedTasksToUpdate);
+      }
+
+      // Update academic year metadata on subjects & studentProfile cleanly if verified year updated
+      if (existingSubjects.some((s) => s.academicYear !== manifest.academicYear)) {
+        await targetDb.subjects.bulkPut(
+          existingSubjects.map((s) => ({
+            ...s,
+            academicYear: manifest.academicYear,
+          }))
+        );
+      }
+      if (studentProfile && studentProfile.academicYear !== manifest.academicYear) {
+        await targetDb.studentProfile.put({
+          ...studentProfile,
+          academicYear: manifest.academicYear,
+          updatedAt: now,
+        });
+      }
+
+      // Recompute verified prerequisite suggestions over active official/user chapters
+      const latestChapters = await targetDb.chapters.toArray();
+      const newDeps = suggestVerifiedDependenciesForChapters(latestChapters, existingDeps);
+      if (newDeps.length > 0) {
+        await targetDb.chapterDependencies.bulkPut(newDeps);
+      }
+
+      await targetDb.curriculumMeta.put({
+        ...currentMeta,
+        localCurriculumVersion: manifest.manifestVersion,
+        latestAvailableVersion: manifest.manifestVersion,
+        academicYear: manifest.academicYear,
+        connectionStatus: "connected",
+        lastCheckedAt: now,
+        lastSuccessfulSyncAt: now,
+        nextScheduledCheckAt: nextWeek,
+        lastError: null,
+        lastManifestUrl: manifestUrl,
+        lastManifestChecksum: manifest.checksum,
+        lastManifestEtag: etag ?? currentMeta.lastManifestEtag,
+      });
+
+      return {
+        skippedDuplicate: false,
+        appliedCount: plan.appliedCount,
+        awaitingApprovalCount: plan.awaitingApprovalCount,
+        rejectedCount: plan.rejectedCount,
+        manifestVersion: manifest.manifestVersion,
+        academicYear: manifest.academicYear,
+      };
+    }
+  );
+}
+
+export async function approveCurriculumUpdate(
+  changeId: string,
+  targetDb: StudyArcDatabase = db
+): Promise<{ applied: boolean; detail: string }> {
+  const now = new Date().toISOString();
+
+  return targetDb.transaction(
+    "rw",
+    [
+      targetDb.chapters,
+      targetDb.missions,
+      targetDb.studySessions,
+      targetDb.studyTasks,
+      targetDb.revisionItems,
+      targetDb.chapterDependencies,
+      targetDb.curriculumPendingUpdates,
+      targetDb.curriculumUpdateHistory,
+      targetDb.chapterIdMappings,
+      targetDb.curriculumMeta,
+    ],
+    async () => {
+      const change = await targetDb.curriculumPendingUpdates.get(changeId);
+      if (!change) {
+        return { applied: false, detail: "Pending curriculum update not found." };
+      }
+
+      const meta = (await targetDb.curriculumMeta.get("main")) ?? createInitialCurriculumMeta();
+      const allChapters = await targetDb.chapters.toArray();
+      let detail = `Approved ${change.affectedChapterTitle}.`;
+
+      if (change.changeType === "renamed_chapter" && change.proposedChapter) {
+        const target = allChapters.find(
+          (c) =>
+            c.subjectId === change.subjectId &&
+            !c.archived &&
+            (c.canonicalKey === change.affectedChapterKey ||
+              c.id === change.affectedChapterKey ||
+              c.title.trim().toLowerCase() === change.oldValue.trim().toLowerCase())
+        );
+
+        if (target) {
+          const updated = buildChapterRecordFromExtracted({
+            spec: change.proposedChapter,
+            academicYear: meta.academicYear,
+            order: target.order,
+            existing: {
+              ...target,
+              previousTitle: target.title,
+            },
+          });
+          await targetDb.chapters.put(updated);
+
+          // Update display chapterTitle across linked historical logs without altering chapter ID or XP
+          const [sessions, tasks, revisions] = await Promise.all([
+            targetDb.studySessions.where("chapterId").equals(target.id).toArray(),
+            targetDb.studyTasks.where("chapterId").equals(target.id).toArray(),
+            targetDb.revisionItems.where("chapterId").equals(target.id).toArray(),
+          ]);
+          if (sessions.length > 0) {
+            await targetDb.studySessions.bulkPut(
+              sessions.map((s) => ({ ...s, chapterTitle: updated.title }))
+            );
+          }
+          if (tasks.length > 0) {
+            await targetDb.studyTasks.bulkPut(
+              tasks.map((t) => ({
+                ...t,
+                chapterTitle: updated.title,
+                updatedAt: now,
+              }))
+            );
+          }
+          if (revisions.length > 0) {
+            await targetDb.revisionItems.bulkPut(
+              revisions.map((r) => ({
+                ...r,
+                chapterTitle: updated.title,
+                updatedAt: now,
+              }))
+            );
+          }
+
+          await targetDb.chapterIdMappings.put({
+            id: nextUniqueTxId("map"),
+            subjectId: target.subjectId,
+            oldChapterId: target.id,
+            oldTitle: target.title,
+            newChapterId: updated.id,
+            newTitle: updated.title,
+            canonicalKey: change.proposedChapter.canonicalKey,
+            mappedAt: now,
+          });
+          detail = `Remapped "${target.title}" → "${updated.title}" with 100% progress & XP preserved.`;
+        }
+      } else if (change.changeType === "removed_chapter") {
+        const target = allChapters.find(
+          (c) =>
+            c.subjectId === change.subjectId &&
+            !c.archived &&
+            (c.canonicalKey === change.affectedChapterKey ||
+              c.id === change.affectedChapterKey ||
+              c.title.trim().toLowerCase() === change.affectedChapterTitle.trim().toLowerCase())
+        );
+        if (target) {
+          await targetDb.chapters.put({
+            ...target,
+            archived: true,
+            archivedAt: now,
+            updatedAt: now,
+          });
+
+          // Flag any pending study tasks referencing the archived chapter rather than deleting user tasks
+          const affectedTasks = await targetDb.studyTasks
+            .where("chapterId")
+            .equals(target.id)
+            .filter((t) => t.status === "pending")
+            .toArray();
+          if (affectedTasks.length > 0) {
+            await targetDb.studyTasks.bulkPut(
+              affectedTasks.map((t) => ({
+                ...t,
+                curriculumReviewFlag: true,
+                curriculumReviewReason: `Chapter "${target.title}" was archived after CBSE syllabus removal review.`,
+                updatedAt: now,
+              }))
+            );
+          }
+          detail = `Archived "${target.title}" safely (XP, sessions & mistakes retained; ${affectedTasks.length} pending task(s) flagged for review).`;
+        }
+      } else if (change.proposedChapter) {
+        const existing = allChapters.find(
+          (c) =>
+            c.subjectId === change.subjectId &&
+            (c.canonicalKey === change.proposedChapter!.canonicalKey ||
+              c.id === change.proposedChapter!.canonicalKey)
+        );
+        const maxOrder = allChapters
+          .filter((c) => c.subjectId === change.subjectId)
+          .reduce((m, c) => Math.max(m, c.order), 0);
+        const rec = buildChapterRecordFromExtracted({
+          spec: change.proposedChapter,
+          academicYear: meta.academicYear,
+          order: existing?.order ?? maxOrder + 1,
+          existing,
+        });
+        await targetDb.chapters.put(rec);
+        if (!existing) {
+          await targetDb.missions.bulkPut(buildDefaultMissionsForNewChapter(rec));
+        }
+      }
+
+      await targetDb.curriculumPendingUpdates.delete(changeId);
+      await targetDb.curriculumUpdateHistory.put({
+        id: nextUniqueTxId("hist-app"),
+        manifestVersion: meta.latestAvailableVersion ?? meta.localCurriculumVersion ?? "manual",
+        changeId: change.id,
+        subjectId: change.subjectId,
+        changeType: change.changeType,
+        category: change.category,
+        status: "applied",
+        summary: detail,
+        oldValue: change.oldValue,
+        newValue: change.newValue,
+        sourceUrl: change.sourceUrl,
+        pageReference: change.pageReference,
+        recordedAt: now,
+      });
+
+      const [latestChapters, existingDeps] = await Promise.all([
+        targetDb.chapters.toArray(),
+        targetDb.chapterDependencies.toArray(),
+      ]);
+      const newDeps = suggestVerifiedDependenciesForChapters(latestChapters, existingDeps);
+      if (newDeps.length > 0) {
+        await targetDb.chapterDependencies.bulkPut(newDeps);
+      }
+
+      return { applied: true, detail };
+    }
+  );
+}
+
+export async function rejectCurriculumUpdate(
+  changeId: string,
+  targetDb: StudyArcDatabase = db
+): Promise<void> {
+  const now = new Date().toISOString();
+  await targetDb.transaction(
+    "rw",
+    [
+      targetDb.curriculumPendingUpdates,
+      targetDb.curriculumUpdateHistory,
+      targetDb.curriculumMeta,
+    ],
+    async () => {
+      const change = await targetDb.curriculumPendingUpdates.get(changeId);
+      if (!change) return;
+      const meta = await targetDb.curriculumMeta.get("main");
+      await targetDb.curriculumPendingUpdates.delete(changeId);
+      await targetDb.curriculumUpdateHistory.put({
+        id: nextUniqueTxId("hist-rej"),
+        manifestVersion: meta?.latestAvailableVersion ?? meta?.localCurriculumVersion ?? "manual",
+        changeId: change.id,
+        subjectId: change.subjectId,
+        changeType: change.changeType,
+        category: change.category,
+        status: "rejected",
+        summary: `Rejected by user: ${change.affectedChapterTitle}`,
+        oldValue: change.oldValue,
+        newValue: change.newValue,
+        sourceUrl: change.sourceUrl,
+        pageReference: change.pageReference,
+        recordedAt: now,
+      });
+    }
+  );
+}
+
+export async function recordCurriculumCheckState(
+  params: {
+    connectionStatus: CurriculumMetaRecord["connectionStatus"];
+    manifestUrl: string;
+    etag?: string | null;
+    error?: string | null;
+  },
+  targetDb: StudyArcDatabase = db
+): Promise<void> {
+  const now = new Date().toISOString();
+  const nextWeek = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString();
+  await targetDb.transaction("rw", [targetDb.curriculumMeta], async () => {
+    const current =
+      (await targetDb.curriculumMeta.get("main")) ?? createInitialCurriculumMeta();
+    await targetDb.curriculumMeta.put({
+      ...current,
+      connectionStatus: params.connectionStatus,
+      lastCheckedAt: now,
+      nextScheduledCheckAt: nextWeek,
+      lastManifestUrl: params.manifestUrl,
+      lastManifestEtag: params.etag ?? current.lastManifestEtag,
+      lastError: params.error ?? null,
+    });
+  });
+}
+
+export async function clearTaskCurriculumReviewFlag(
+  taskId: string,
+  targetDb: StudyArcDatabase = db
+): Promise<void> {
+  await targetDb.studyTasks.update(taskId, {
+    curriculumReviewFlag: false,
+    curriculumReviewReason: undefined,
+    updatedAt: new Date().toISOString(),
+  });
+}
+

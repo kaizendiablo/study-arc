@@ -1,8 +1,11 @@
 import express from "express";
 import type { Request, Response } from "express";
+import fs from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { GoogleGenAI } from "@google/genai";
+import type { CurriculumManifest } from "./src/types";
+import { runOfficialCbseMonitor } from "./src/curriculum/pdfExtractor";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -24,6 +27,85 @@ async function startServer() {
 
   app.get("/api/health", (_req: Request, res: Response) => {
     res.json({ ok: true, aiConfigured: Boolean(process.env.GEMINI_API_KEY?.trim()) });
+  });
+
+  const manifestFilePath = path.join(__dirname, "public", "curriculum", "cbse-manifest.json");
+  const reportFilePath = path.join(__dirname, "public", "curriculum", "cbse-change-report.json");
+
+  const readStoredManifest = async (): Promise<CurriculumManifest | null> => {
+    try {
+      const raw = await fs.readFile(manifestFilePath, "utf8");
+      const parsed = JSON.parse(raw) as CurriculumManifest;
+      return parsed?.schema === "study-arc-cbse-manifest" ? parsed : null;
+    } catch {
+      return null;
+    }
+  };
+
+  app.get("/api/curriculum/manifest", async (req: Request, res: Response) => {
+    const manifest = await readStoredManifest();
+    if (!manifest) {
+      res.status(404).json({ error: "No CBSE curriculum manifest has been generated yet." });
+      return;
+    }
+    const etag = `"${manifest.checksum}"`;
+    res.setHeader("ETag", etag);
+    res.setHeader("Cache-Control", "no-cache");
+    if (req.headers["if-none-match"] === etag) {
+      res.status(304).end();
+      return;
+    }
+    res.json(manifest);
+  });
+
+  app.post("/api/curriculum/refresh", async (_req: Request, res: Response) => {
+    const previousManifest = await readStoredManifest();
+    try {
+      const result = await runOfficialCbseMonitor({
+        previousManifest,
+        generator: "server_sync",
+      });
+
+      if (!result.anyNetworkSuccess) {
+        res.status(502).json({
+          anyNetworkSuccess: false,
+          manifest: previousManifest,
+          failures: result.failures,
+          error:
+            "Unable to reach cbseacademic.nic.in from server. Preserving existing verified manifest.",
+        });
+        return;
+      }
+
+      await fs.mkdir(path.dirname(manifestFilePath), { recursive: true });
+      await fs.writeFile(
+        manifestFilePath,
+        `${JSON.stringify(result.manifest, null, 2)}\n`,
+        "utf8"
+      );
+      if (result.manifest.changeReport) {
+        await fs.writeFile(
+          reportFilePath,
+          `${JSON.stringify(result.manifest.changeReport, null, 2)}\n`,
+          "utf8"
+        );
+      }
+
+      res.json({
+        anyNetworkSuccess: true,
+        manifest: result.manifest,
+        failures: result.failures,
+      });
+    } catch (error) {
+      const message =
+        error instanceof Error ? error.message : "Unexpected curriculum refresh error.";
+      res.status(500).json({
+        anyNetworkSuccess: false,
+        manifest: previousManifest,
+        failures: [message],
+        error: message,
+      });
+    }
   });
 
   app.post("/api/ai/tutor", async (req: Request, res: Response) => {
@@ -183,6 +265,348 @@ async function startServer() {
     } catch (error) {
       const message = error instanceof Error ? error.message : "Unexpected AI Quiz error.";
       console.error("[AI Quiz Error]", message);
+      res.status(500).json({ error: message });
+    }
+  });
+
+  app.post("/api/ai/questions", async (req: Request, res: Response) => {
+    try {
+      const { subjectName, chapterTitle, topic, difficulty, category, count } = req.body as {
+        subjectId?: string;
+        subjectName?: string;
+        chapterId?: string;
+        chapterTitle?: string;
+        topic?: string;
+        difficulty?: string;
+        category?: string;
+        count?: number;
+      };
+
+      if (!subjectName || !chapterTitle) {
+        res.status(400).json({ error: "subjectName and chapterTitle are required." });
+        return;
+      }
+
+      const ai = getAiClient();
+      if (!ai) {
+        res.status(503).json({
+          error:
+            "Gemini API key is not configured. Offline local question bank will be used.",
+        });
+        return;
+      }
+
+      const qCount = Math.min(10, Math.max(1, Math.round(Number(count) || 4)));
+      const targetDiff = difficulty || "Medium";
+      const targetCat = category || "Mixed";
+
+      const interaction = await ai.interactions.create({
+        model: "gemini-4-hydrogen",
+        input: [
+          `Generate ${qCount} CBSE Class 12 practice questions.`,
+          `Subject: ${subjectName}`,
+          `Chapter: ${chapterTitle}`,
+          topic ? `Specific Topic Focus: ${topic}` : "",
+          `Difficulty: ${targetDiff}`,
+          `Question Category: ${targetCat}`,
+          "NEVER claim these are official CBSE Past Year Questions (PYQs) or cite specific past exam years.",
+          "For objective categories (MCQ or Assertion and Reason), provide 4 distinct options and a 0-based correctOptionIndex (0..3). For descriptive categories (Short Answer, Long Answer, Numerical Problem, Derivation, Case-Based, Application-Based, Programming, Subject-Specific), leave options as an empty array and provide clear step-by-step markingScheme checkpoints and model correctAnswerText.",
+        ]
+          .filter(Boolean)
+          .join("\n"),
+        system_instruction:
+          "You are an NCERT-aligned CBSE Class 12 academic question author. Return strictly valid JSON matching the schema. Always keep conceptTags concise and syllabus-accurate.",
+        store: false,
+        response_format: {
+          type: "text",
+          mime_type: "application/json",
+          schema: {
+            type: "object",
+            properties: {
+              questions: {
+                type: "array",
+                items: {
+                  type: "object",
+                  properties: {
+                    topic: { type: "string" },
+                    category: { type: "string" },
+                    difficulty: { type: "string" },
+                    marks: { type: "integer" },
+                    prompt: { type: "string" },
+                    options: { type: "array", items: { type: "string" } },
+                    correctOptionIndex: { type: "integer" },
+                    correctAnswerText: { type: "string" },
+                    markingScheme: { type: "array", items: { type: "string" } },
+                    explanation: { type: "string" },
+                    conceptTags: { type: "array", items: { type: "string" } },
+                  },
+                  required: [
+                    "topic",
+                    "category",
+                    "difficulty",
+                    "marks",
+                    "prompt",
+                    "correctAnswerText",
+                    "markingScheme",
+                    "explanation",
+                    "conceptTags",
+                  ],
+                },
+              },
+            },
+            required: ["questions"],
+          },
+        },
+      });
+
+      const raw = interaction.output_text?.trim();
+      if (!raw) {
+        res.status(502).json({ error: "AI Question Generator returned an empty response." });
+        return;
+      }
+
+      const parsed = JSON.parse(raw) as { questions?: unknown[] };
+      if (!Array.isArray(parsed.questions) || parsed.questions.length === 0) {
+        res.status(502).json({ error: "AI Question Generator returned invalid output." });
+        return;
+      }
+
+      res.json({ questions: parsed.questions });
+    } catch (error) {
+      const message =
+        error instanceof Error ? error.message : "Unexpected AI Question Generator error.";
+      console.error("[AI Questions Error]", message);
+      res.status(500).json({ error: message });
+    }
+  });
+
+  app.post("/api/ai/evaluate", async (req: Request, res: Response) => {
+    try {
+      const {
+        chapterTitle,
+        category,
+        maxMarks,
+        prompt,
+        markingScheme,
+        modelAnswer,
+        studentAnswer,
+      } = req.body as {
+        subjectId?: string;
+        chapterTitle?: string;
+        category?: string;
+        maxMarks?: number;
+        prompt?: string;
+        markingScheme?: string[];
+        modelAnswer?: string;
+        studentAnswer?: string;
+      };
+
+      if (!prompt || !studentAnswer) {
+        res.status(400).json({ error: "Question prompt and studentAnswer are required." });
+        return;
+      }
+
+      const ai = getAiClient();
+      if (!ai) {
+        res.status(503).json({
+          error: "Gemini API key not configured. Offline rubric check will be used.",
+        });
+        return;
+      }
+
+      const safeMaxMarks = Math.max(1, Math.min(10, Number(maxMarks) || 2));
+
+      const interaction = await ai.interactions.create({
+        model: "gemini-4-hydrogen",
+        input: [
+          `Chapter: ${chapterTitle || "CBSE Class 12"} (${category || "Descriptive"})`,
+          `Max Marks: ${safeMaxMarks}`,
+          `Question: ${prompt}`,
+          `Expected Marking Scheme Points: ${(markingScheme ?? []).join(" | ")}`,
+          `Reference Model Answer: ${modelAnswer || ""}`,
+          `Student Written Answer: ${studentAnswer}`,
+          "Evaluate fairly against the marking scheme checkpoints. Identify missing concepts, calculation errors, and flawed reasoning clearly.",
+        ].join("\n"),
+        system_instruction:
+          "You are a CBSE Class 12 descriptive answer evaluator providing constructive formative feedback (never claim official CBSE board examiner authority). Return strictly valid JSON.",
+        store: false,
+        response_format: {
+          type: "text",
+          mime_type: "application/json",
+          schema: {
+            type: "object",
+            properties: {
+              marksAwarded: { type: "number" },
+              expectedPoints: { type: "array", items: { type: "string" } },
+              missingConcepts: { type: "array", items: { type: "string" } },
+              calculationErrors: { type: "array", items: { type: "string" } },
+              incorrectReasoning: { type: "array", items: { type: "string" } },
+              suggestedCorrection: { type: "string" },
+              confidence: { type: "string", enum: ["High", "Medium", "Low"] },
+            },
+            required: [
+              "marksAwarded",
+              "expectedPoints",
+              "missingConcepts",
+              "calculationErrors",
+              "incorrectReasoning",
+              "suggestedCorrection",
+              "confidence",
+            ],
+          },
+        },
+      });
+
+      const raw = interaction.output_text?.trim();
+      if (!raw) {
+        res.status(502).json({ error: "AI Evaluator returned an empty response." });
+        return;
+      }
+
+      const parsed = JSON.parse(raw) as Record<string, unknown>;
+      res.json(parsed);
+    } catch (error) {
+      const message =
+        error instanceof Error ? error.message : "Unexpected AI Evaluation error.";
+      console.error("[AI Evaluate Error]", message);
+      res.status(500).json({ error: message });
+    }
+  });
+
+  app.post("/api/ai/planner", async (req: Request, res: Response) => {
+    try {
+      const {
+        scope,
+        targetDate,
+        todayIso,
+        dailyAvailableMinutes,
+        alreadyScheduledTodayMinutes,
+        academicLevel,
+        preferredSubjects,
+        overdueCount,
+        revisionsDueCount,
+        upcomingExams,
+        topRecommendations,
+        instructions,
+      } = req.body as {
+        scope?: "daily" | "weekly";
+        targetDate?: string;
+        todayIso?: string;
+        dailyAvailableMinutes?: number;
+        alreadyScheduledTodayMinutes?: number;
+        academicLevel?: string;
+        preferredSubjects?: string[];
+        overdueCount?: number;
+        revisionsDueCount?: number;
+        upcomingExams?: Array<{ title: string; subjectId: string; examDate: string }>;
+        topRecommendations?: Array<{
+          chapterId: string;
+          subjectId: string;
+          chapterTitle: string;
+          recommendedQuestionCount: number;
+          recommendedDifficulty: string;
+          needsConceptualLearning: boolean;
+          revisionDue: boolean;
+          reasons: string[];
+        }>;
+        instructions?: string;
+      };
+
+      const ai = getAiClient();
+      if (!ai) {
+        res.status(503).json({
+          error: "Gemini API key not configured. Rule-based adaptive planner will be used.",
+        });
+        return;
+      }
+
+      const interaction = await ai.interactions.create({
+        model: "gemini-4-hydrogen",
+        input: JSON.stringify({
+          scope: scope || "daily",
+          targetDate,
+          todayIso,
+          dailyAvailableMinutes,
+          alreadyScheduledTodayMinutes,
+          academicLevel,
+          preferredSubjects,
+          overdueCount,
+          revisionsDueCount,
+          upcomingExams,
+          topRecommendations,
+          studentInstructions: instructions || "",
+          rules: [
+            "ONLY use chapterId and subjectId values provided inside topRecommendations.",
+            "Respect dailyAvailableMinutes strictly (leave room for breaks after >= 50m study).",
+            "Do NOT replace existing tasks; propose additive or catch-up blocks with clear reason and completionCriteria.",
+          ],
+        }),
+        system_instruction:
+          "You are Study Arc's adaptive academic scheduler. Return strictly valid JSON proposing realistic study blocks (Learning, Practice, Assessment, Revision, Break) using ONLY chapterIds from topRecommendations.",
+        store: false,
+        response_format: {
+          type: "text",
+          mime_type: "application/json",
+          schema: {
+            type: "object",
+            properties: {
+              summaryReason: { type: "string" },
+              blocks: {
+                type: "array",
+                items: {
+                  type: "object",
+                  properties: {
+                    title: { type: "string" },
+                    subjectId: { type: "string" },
+                    chapterId: { type: "string" },
+                    topic: { type: "string" },
+                    taskType: {
+                      type: "string",
+                      enum: ["Learning", "Practice", "Assessment", "Revision", "Break"],
+                    },
+                    plannedDate: { type: "string" },
+                    plannedMinutes: { type: "integer" },
+                    priority: { type: "string", enum: ["Low", "Medium", "High"] },
+                    recommendedQuestionCount: { type: "integer" },
+                    difficulty: {
+                      type: "string",
+                      enum: ["Easy", "Medium", "Hard", "Board Level"],
+                    },
+                    reason: { type: "string" },
+                    completionCriteria: { type: "string" },
+                  },
+                  required: [
+                    "title",
+                    "subjectId",
+                    "chapterId",
+                    "topic",
+                    "taskType",
+                    "plannedDate",
+                    "plannedMinutes",
+                    "priority",
+                    "reason",
+                    "completionCriteria",
+                  ],
+                },
+              },
+            },
+            required: ["summaryReason", "blocks"],
+          },
+        },
+      });
+
+      const raw = interaction.output_text?.trim();
+      if (!raw) {
+        res.status(502).json({ error: "AI Planner returned an empty response." });
+        return;
+      }
+
+      const parsed = JSON.parse(raw) as { summaryReason?: string; blocks?: unknown[] };
+      res.json(parsed);
+    } catch (error) {
+      const message =
+        error instanceof Error ? error.message : "Unexpected AI Planner error.";
+      console.error("[AI Planner Error]", message);
       res.status(500).json({ error: message });
     }
   });

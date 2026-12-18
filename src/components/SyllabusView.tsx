@@ -1,23 +1,31 @@
 import React, { useEffect, useMemo, useState } from "react";
 import {
+  AlertTriangle,
   Check,
   CheckCircle2,
   CircleDashed,
   Compass,
   Crown,
   Edit3,
+  Lock,
   Play,
   Plus,
   Search,
+  Sparkles,
   Trash2,
+  Unlock,
   X,
 } from "lucide-react";
 import { ACADEMIC_YEAR, getSubjectById } from "../data/curriculum";
+import type { CentralAcademicSnapshot } from "../academic/academicEngine";
 import type {
+  AdaptiveChapterState,
   ChapterRecord,
   ChapterStatus,
   MissionRecord,
   PracticeLogRecord,
+  PrerequisiteUnlockRecord,
+  QuestionRecord,
   RevisionItemRecord,
   StudySessionLog,
   SubjectId,
@@ -31,18 +39,23 @@ import {
 } from "../db/studyArcDb";
 import { getSubjectProgressStats } from "../utils/gamification";
 import { getSubjectVisualTheme } from "../utils/subjectTheme";
+import { PrerequisiteAssessment } from "./PrerequisiteAssessment";
 import { WeakChaptersPanel } from "./WeakChaptersPanel";
 
 interface SyllabusViewProps {
+  snapshot: CentralAcademicSnapshot;
   subjects: SubjectRecord[];
   chapters: ChapterRecord[];
   missions: MissionRecord[];
   sessions: StudySessionLog[];
   revisions: RevisionItemRecord[];
   practiceLogs: PracticeLogRecord[];
+  questions: QuestionRecord[];
+  unlocks: PrerequisiteUnlockRecord[];
   selectedSubject: SubjectId | "all";
   onSelectSubject: (subject: SubjectId | "all") => void;
   onStartFocusOnChapter: (chapter: ChapterRecord) => void;
+  onPracticeChapter: (chapter: ChapterRecord, topic?: string) => void;
 }
 
 type StatusFilter = "all" | ChapterStatus;
@@ -79,19 +92,45 @@ function renderStatusIndicator(status: ChapterStatus) {
   }
 }
 
+function renderAdaptiveBadgeClass(state: AdaptiveChapterState): string {
+  switch (state) {
+    case "Locked":
+      return "text-amber-600 dark:text-amber-400 bg-amber-500/10 border-amber-500/30";
+    case "Mastered":
+      return "text-emerald-600 dark:text-emerald-400 bg-emerald-500/10 border-emerald-500/30";
+    case "Revision Due":
+      return "text-rose-600 dark:text-rose-400 bg-rose-500/10 border-rose-500/30";
+    case "Practising":
+      return "text-sky-600 dark:text-sky-400 bg-sky-500/10 border-sky-500/30";
+    case "Learning":
+      return "text-violet-600 dark:text-violet-400 bg-violet-500/10 border-violet-500/30";
+    case "Available":
+    default:
+      return "text-slate-600 dark:text-slate-300 bg-slate-500/10 border-slate-500/25";
+  }
+}
+
 export const SyllabusView: React.FC<SyllabusViewProps> = ({
+  snapshot,
   subjects,
   chapters,
   missions,
   sessions,
   revisions,
   practiceLogs,
+  questions,
+  unlocks,
   selectedSubject,
   onSelectSubject,
   onStartFocusOnChapter,
+  onPracticeChapter,
 }) => {
   const [searchQuery, setSearchQuery] = useState("");
   const [statusFilter, setStatusFilter] = useState<StatusFilter>("all");
+  const [showArchived, setShowArchived] = useState(false);
+  const [diagnosticChapterId, setDiagnosticChapterId] = useState<string | null>(
+    null
+  );
 
   // Add Chapter modal form state
   const [showAddForm, setShowAddForm] = useState(false);
@@ -131,11 +170,25 @@ export const SyllabusView: React.FC<SyllabusViewProps> = ({
     return map;
   }, [missions]);
 
+  const archivedCount = useMemo(
+    () =>
+      chapters.filter(
+        (ch) =>
+          Boolean(ch.archived) &&
+          (selectedSubject === "all" || ch.subjectId === selectedSubject)
+      ).length,
+    [chapters, selectedSubject]
+  );
+
   const subjectScopedChapters = useMemo(() => {
     return [...chapters]
       .sort((a, b) => a.order - b.order)
-      .filter((ch) => selectedSubject === "all" || ch.subjectId === selectedSubject);
-  }, [chapters, selectedSubject]);
+      .filter(
+        (ch) =>
+          (showArchived || !ch.archived) &&
+          (selectedSubject === "all" || ch.subjectId === selectedSubject)
+      );
+  }, [chapters, selectedSubject, showArchived]);
 
   const statusCounts = useMemo(() => {
     const counts: Record<StatusFilter, number> = {
@@ -252,14 +305,25 @@ export const SyllabusView: React.FC<SyllabusViewProps> = ({
             </p>
           </div>
 
-          <button
-            type="button"
-            onClick={handleOpenAddForm}
-            className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium rounded-lg bg-sky-600 hover:bg-sky-500 text-white active:scale-[0.98] transition-all whitespace-nowrap shrink-0 self-start sm:self-auto"
-          >
-            <Plus className="w-3.5 h-3.5" />
-            <span>Add Chapter</span>
-          </button>
+          <div className="flex flex-wrap items-center gap-2 self-start sm:self-auto shrink-0">
+            {archivedCount > 0 ? (
+              <button
+                type="button"
+                onClick={() => setShowArchived((v) => !v)}
+                className="px-3 py-2 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 whitespace-nowrap"
+              >
+                {showArchived ? "Hide Archived" : `Show Archived (${archivedCount})`}
+              </button>
+            ) : null}
+            <button
+              type="button"
+              onClick={handleOpenAddForm}
+              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium rounded-lg bg-sky-600 hover:bg-sky-500 text-white active:scale-[0.98] transition-all whitespace-nowrap shrink-0"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              <span>Add Chapter</span>
+            </button>
+          </div>
         </div>
 
         {/* Active Subject Progress Bar when filtered to 1 subject */}
@@ -408,6 +472,9 @@ export const SyllabusView: React.FC<SyllabusViewProps> = ({
             const isEditing = editingId === chapter.id;
             const statusMeta = renderStatusIndicator(chapter.status);
             const StatusIcon = statusMeta.icon;
+            const masteryEv = snapshot.masteryMap.get(chapter.id);
+            const prereqEval = snapshot.prerequisiteMap.get(chapter.id);
+            const smartRec = snapshot.recommendationMap.get(chapter.id);
 
             return (
               <article
@@ -536,7 +603,31 @@ export const SyllabusView: React.FC<SyllabusViewProps> = ({
                             <StatusIcon className="w-3.5 h-3.5 shrink-0" />
                             <span>{chapter.status}</span>
                           </span>
-                          {chapter.isPlaceholder ? (
+                          {chapter.archived ? (
+                            <>
+                              <span aria-hidden="true">·</span>
+                              <span className="text-slate-500 dark:text-slate-400 font-medium">
+                                Archived
+                              </span>
+                            </>
+                          ) : chapter.originType === "official_cbse" ? (
+                            <>
+                              <span aria-hidden="true">·</span>
+                              <span className="text-emerald-600 dark:text-emerald-400 font-medium">
+                                Official CBSE
+                                {chapter.sourcePageReference
+                                  ? ` (${chapter.sourcePageReference})`
+                                  : ""}
+                              </span>
+                            </>
+                          ) : chapter.originType === "user_added" ? (
+                            <>
+                              <span aria-hidden="true">·</span>
+                              <span className="text-sky-600 dark:text-sky-400 font-medium">
+                                User Added
+                              </span>
+                            </>
+                          ) : chapter.isPlaceholder ? (
                             <>
                               <span aria-hidden="true">·</span>
                               <span className="text-amber-600 dark:text-amber-400 font-medium">
@@ -545,13 +636,52 @@ export const SyllabusView: React.FC<SyllabusViewProps> = ({
                             </>
                           ) : null}
                         </div>
-                        <h3 className="font-display text-base font-semibold text-slate-900 dark:text-slate-50">
-                          {chapter.title}
+                        <h3 className="font-display text-base font-semibold text-slate-900 dark:text-slate-50 flex flex-wrap items-center gap-2">
+                          <span>{chapter.title}</span>
+                          {masteryEv ? (
+                            <span
+                              className={`inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium rounded-md border ${renderAdaptiveBadgeClass(
+                                masteryEv.adaptiveState
+                              )}`}
+                            >
+                              {masteryEv.adaptiveState === "Locked" ? (
+                                <Lock className="w-3 h-3" />
+                              ) : null}
+                              <span>{masteryEv.adaptiveState}</span>
+                            </span>
+                          ) : null}
                         </h3>
                         {chapter.notes ? (
                           <p className="text-xs text-slate-500 dark:text-slate-400">
                             {chapter.notes}
                           </p>
+                        ) : null}
+                        {masteryEv ? (
+                          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                            <span>
+                              Mastery:{" "}
+                              <strong className="text-slate-800 dark:text-slate-200">
+                                {masteryEv.masteryScore !== null
+                                  ? `${masteryEv.masteryScore}% (${masteryEv.confidence})`
+                                  : "Not enough mastery data"}
+                              </strong>
+                            </span>
+                            <span aria-hidden="true">·</span>
+                            <span>
+                              {chapter.weightageVerified
+                                ? `Verified weightage: ${chapter.marksWeight}m`
+                                : masteryEv.importanceLabel}
+                            </span>
+                            {masteryEv.uncorrectedMistakeCount > 0 ? (
+                              <>
+                                <span aria-hidden="true">·</span>
+                                <span className="text-rose-600 dark:text-rose-400">
+                                  {masteryEv.uncorrectedMistakeCount} open mistake
+                                  {masteryEv.uncorrectedMistakeCount === 1 ? "" : "s"}
+                                </span>
+                              </>
+                            ) : null}
+                          </div>
                         ) : null}
                       </div>
 
@@ -594,6 +724,20 @@ export const SyllabusView: React.FC<SyllabusViewProps> = ({
 
                         <button
                           type="button"
+                          onClick={() =>
+                            onPracticeChapter(
+                              chapter,
+                              smartRec?.topicsRequiringAttention[0]
+                            )
+                          }
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg bg-violet-600/90 hover:bg-violet-500 text-white active:scale-[0.98] transition-all whitespace-nowrap shrink-0"
+                        >
+                          <Sparkles className="w-3.5 h-3.5" />
+                          <span>Practise</span>
+                        </button>
+
+                        <button
+                          type="button"
                           onClick={() => onStartFocusOnChapter(chapter)}
                           className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 active:scale-[0.98] transition-all whitespace-nowrap shrink-0"
                         >
@@ -628,6 +772,86 @@ export const SyllabusView: React.FC<SyllabusViewProps> = ({
                         style={{ width: `${chapter.progressPercent}%` }}
                       />
                     </div>
+
+                    {/* Prerequisite Lock or Unverified Notice & Smart Recommendation */}
+                    {prereqEval && (prereqEval.isLocked || prereqEval.overridden || prereqEval.hasUnverifiedDependencies) ? (
+                      <div
+                        className={`p-3 rounded-xl border flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 text-xs ${
+                          prereqEval.isLocked
+                            ? "bg-amber-500/8 border-amber-500/35 text-amber-800 dark:text-amber-200"
+                            : prereqEval.overridden
+                              ? "bg-violet-500/8 border-violet-500/30 text-violet-800 dark:text-violet-200"
+                              : "bg-slate-50 dark:bg-[#080D1B] border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300"
+                        }`}
+                      >
+                        <div className="flex items-start gap-2 min-w-0">
+                          {prereqEval.isLocked ? (
+                            <Lock className="w-4 h-4 shrink-0 mt-0.5 text-amber-500" />
+                          ) : prereqEval.overridden ? (
+                            <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-violet-500" />
+                          ) : (
+                            <Unlock className="w-4 h-4 shrink-0 mt-0.5 text-slate-400" />
+                          )}
+                          <div className="space-y-0.5 min-w-0">
+                            {prereqEval.isLocked ? (
+                              <>
+                                <div className="font-semibold">
+                                  Prerequisite Locked ({prereqEval.missingRequirements.length} missing)
+                                </div>
+                                <div className="text-[11px] opacity-90">
+                                  Requires:{" "}
+                                  {prereqEval.missingRequirements
+                                    .map(
+                                      (m) =>
+                                        `${m.prerequisiteChapter?.title ?? "Prerequisite"} (${m.dependency.requiredConcept})`
+                                    )
+                                    .join(" · ")}
+                                </div>
+                              </>
+                            ) : prereqEval.overridden ? (
+                              <div>
+                                Manual Override Active — prerequisite remains unmastered. Diagnostic test still available.
+                              </div>
+                            ) : (
+                              <div>
+                                Suggested prerequisite linked (unverified placeholder — auto-lock disabled).
+                              </div>
+                            )}
+                          </div>
+                        </div>
+
+                        {prereqEval.hasDependencies ? (
+                          <button
+                            type="button"
+                            onClick={() => setDiagnosticChapterId(chapter.id)}
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 hover:opacity-90 whitespace-nowrap shrink-0 self-start sm:self-auto"
+                          >
+                            <span>
+                              {prereqEval.isLocked
+                                ? "Diagnostic / Override"
+                                : "Prerequisite Details"}
+                            </span>
+                          </button>
+                        ) : null}
+                      </div>
+                    ) : null}
+
+                    {smartRec ? (
+                      <div className="px-3 py-2 rounded-xl bg-slate-50/80 dark:bg-[#080D1B]/75 border border-slate-200/70 dark:border-slate-800/80 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-600 dark:text-slate-300">
+                        <span>
+                          <strong className="text-sky-700 dark:text-sky-400">
+                            Next Action:
+                          </strong>{" "}
+                          {smartRec.nextActionLabel} · {smartRec.recommendedQuestionCount} Qs (
+                          {smartRec.recommendedDifficulty} · {smartRec.recommendedQuestionType})
+                        </span>
+                        {smartRec.topicsRequiringAttention.length > 0 ? (
+                          <span className="font-mono text-slate-500 dark:text-slate-400">
+                            Focus topics: {smartRec.topicsRequiringAttention.slice(0, 2).join(", ")}
+                          </span>
+                        ) : null}
+                      </div>
+                    ) : null}
 
                     {/* Chapter Study Missions */}
                     <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-1">
@@ -823,6 +1047,25 @@ export const SyllabusView: React.FC<SyllabusViewProps> = ({
           </form>
         </div>
       ) : null}
+
+      {/* Prerequisite Diagnostic & Override Modal */}
+      {(() => {
+        if (!diagnosticChapterId) return null;
+        const targetCh = chapters.find((c) => c.id === diagnosticChapterId);
+        const evalItem = targetCh ? snapshot.prerequisiteMap.get(targetCh.id) : null;
+        if (!targetCh || !evalItem) return null;
+        return (
+          <PrerequisiteAssessment
+            chapter={targetCh}
+            prereqEval={evalItem}
+            subjects={subjects}
+            storedQuestions={questions}
+            unlocks={unlocks}
+            onClose={() => setDiagnosticChapterId(null)}
+            onUnlocked={() => setDiagnosticChapterId(null)}
+          />
+        );
+      })()}
     </div>
   );
 };

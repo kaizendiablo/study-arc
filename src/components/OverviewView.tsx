@@ -5,26 +5,34 @@ import {
   Award,
   BookOpen,
   Calendar,
-  CalendarClock,
   Check,
   CheckCircle2,
   Compass,
   Database,
   Download,
   Flame,
+  GraduationCap,
   ListChecks,
   Lock,
   Play,
   RotateCcw,
   ShieldCheck,
+  Sparkles,
   Trophy,
+  Unlock,
   Upload,
+  User,
   X,
 } from "lucide-react";
 import { ACADEMIC_YEAR, getSubjectById } from "../data/curriculum";
+import type { CentralAcademicSnapshot } from "../academic/academicEngine";
 import type {
+  AcademicLevelNumber,
   ActiveTab,
   ChapterRecord,
+  CurriculumMetaRecord,
+  ExamEventRecord,
+  MistakeRecord,
   PracticeLogRecord,
   ProgressRecord,
   RevisionItemRecord,
@@ -36,7 +44,6 @@ import type {
   XpTransactionRecord,
 } from "../types";
 import {
-  completeRevisionItem,
   exportBackupData,
   importBackupData,
   resetDatabaseToCleanPlaceholders,
@@ -52,7 +59,6 @@ import {
   getTodayIso,
   toLocalIsoDate,
 } from "../utils/gamification";
-import { classifyRevisionSchedule } from "../utils/revisionEngine";
 import {
   calculateStudyStreak,
   getWeeklyFocusMinutes,
@@ -64,23 +70,33 @@ import {
   getPlayerLevelInfo,
 } from "../utils/xpEngine";
 import { ArcGauge } from "./ArcGauge";
+import { DailyRevisionBlock } from "./DailyRevisionBlock";
 import { RankEmblem } from "./RankEmblem";
 import { WeakChaptersPanel } from "./WeakChaptersPanel";
 
 interface OverviewViewProps {
+  snapshot: CentralAcademicSnapshot;
   subjects: SubjectRecord[];
   chapters: ChapterRecord[];
   sessions: StudySessionLog[];
   tasks: StudyTaskRecord[];
   revisions: RevisionItemRecord[];
+  mistakes: MistakeRecord[];
+  exams: ExamEventRecord[];
   xpTransactions: XpTransactionRecord[];
   practiceLogs: PracticeLogRecord[];
   progress: ProgressRecord;
   preferences: UserPreferences;
+  curriculumMeta?: CurriculumMetaRecord;
+  pendingCurriculumUpdatesCount?: number;
+  isRefreshingCurriculum?: boolean;
+  onRefreshCurriculum?: () => Promise<void>;
   onSelectSubject: (subjectId: SubjectId) => void;
   onNavigateTab: (tab: ActiveTab) => void;
   onStartFocusOnChapter: (chapter: ChapterRecord) => void;
   onStartFocusFromTask: (task: StudyTaskRecord) => void;
+  onPracticeChapter: (chapter: ChapterRecord, topic?: string) => void;
+  onStartLevelAssessment: (targetLevel: AcademicLevelNumber) => void;
   onUpdateExamDate: (date: string) => void;
   onUpdateDailyGoal: (minutes: number) => void;
   onUpdateStreakMinMinutes: (minutes: number) => void;
@@ -95,19 +111,28 @@ function getTimeGreeting(): string {
 }
 
 export const OverviewView: React.FC<OverviewViewProps> = ({
+  snapshot,
   subjects,
   chapters,
   sessions,
   tasks,
   revisions,
+  mistakes,
+  exams,
   xpTransactions,
   practiceLogs,
   progress,
   preferences,
+  curriculumMeta,
+  pendingCurriculumUpdatesCount = 0,
+  isRefreshingCurriculum = false,
+  onRefreshCurriculum,
   onSelectSubject,
   onNavigateTab,
   onStartFocusOnChapter,
   onStartFocusFromTask,
+  onPracticeChapter,
+  onStartLevelAssessment,
   onUpdateExamDate,
   onUpdateDailyGoal,
   onUpdateStreakMinMinutes,
@@ -231,31 +256,18 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
     [tasks, todayIso]
   );
 
-  // Revisions summary
-  const revisionSchedule = useMemo(
-    () => classifyRevisionSchedule(revisions, todayIso),
-    [revisions, todayIso]
+  const recommendedChapterRecord = useMemo(
+    () =>
+      snapshot.recommendedNextChapter
+        ? chapters.find((c) => c.id === snapshot.recommendedNextChapter?.chapterId) ??
+          null
+        : null,
+    [snapshot.recommendedNextChapter, chapters]
   );
 
-  const priorityRevisions = useMemo(
-    () => [
-      ...revisionSchedule.overdue.map((o) => ({
-        item: o.item,
-        tag: `Overdue ${o.daysOverdue}d`,
-        urgent: true,
-      })),
-      ...revisionSchedule.dueToday.map((item) => ({
-        item,
-        tag: "Due Today",
-        urgent: true,
-      })),
-      ...revisionSchedule.upcoming.map((item) => ({
-        item,
-        tag: `Due ${item.nextDueDate}`,
-        urgent: false,
-      })),
-    ].slice(0, 5),
-    [revisionSchedule]
+  const subjectSummaryMap = useMemo(
+    () => new Map(snapshot.subjectSummaries.map((s) => [s.subject.id, s])),
+    [snapshot.subjectSummaries]
   );
 
   // Subject stats + weak-subject diagnostic computed strictly from real chapters
@@ -286,12 +298,17 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
     [subjectOverview]
   );
 
+  const activeChapters = useMemo(
+    () => chapters.filter((ch) => !ch.archived),
+    [chapters]
+  );
+
   const totalMasteredChapters = useMemo(
     () =>
-      chapters.filter(
+      activeChapters.filter(
         (ch) => ch.status === "Mastered" || ch.progressPercent >= 100
       ).length,
-    [chapters]
+    [activeChapters]
   );
 
   const achievements = useMemo(
@@ -314,7 +331,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
   );
 
   const unlockedCount = achievements.filter((a) => a.unlocked).length;
-  const placeholderCount = chapters.filter((c) => c.isPlaceholder).length;
+  const placeholderCount = activeChapters.filter((c) => c.isPlaceholder).length;
 
   const recentLedger = useMemo(() => {
     if (xpTransactions.length > 0) {
@@ -432,13 +449,13 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
             <div className="lg:col-span-7 space-y-5">
               <div className="space-y-1.5">
                 <p className="text-xs font-medium text-sky-700 dark:text-sky-400">
-                  {ACADEMIC_YEAR} Academic Command Centre · Offline IndexedDB
+                  {curriculumMeta?.academicYear || ACADEMIC_YEAR} Academic Command Centre · Offline IndexedDB
                 </p>
                 <h2 className="font-display text-2xl sm:text-3xl font-bold tracking-tight text-slate-900 dark:text-slate-50 text-balance">
-                  {getTimeGreeting()}, {rank.title}
+                  {getTimeGreeting()}, {snapshot.profile.name || rank.title}
                 </h2>
                 <p className="text-sm text-slate-600 dark:text-slate-400 max-w-xl">
-                  Execute your daily study tasks, build real focus streaks, and track spaced revisions across all six Class 12 subjects.
+                  Execute your daily study tasks, build real focus streaks, and track demonstrated mastery across all six Class 12 subjects.
                 </p>
               </div>
 
@@ -496,7 +513,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
                     Chapters Mastered
                   </div>
                   <div className="font-mono tabular-nums text-lg font-semibold text-slate-900 dark:text-slate-100">
-                    {totalMasteredChapters} / {chapters.length}
+                    {totalMasteredChapters} / {activeChapters.length}
                   </div>
                 </div>
                 <div>
@@ -692,7 +709,301 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
         </div>
       </section>
 
-      {/* Today's Planned Tasks & Upcoming/Overdue Revisions */}
+      {/* CBSE Curriculum Intelligence Status Strip */}
+      {curriculumMeta ? (
+        <section className="rounded-xl border border-slate-200/90 dark:border-slate-800/90 bg-white/90 dark:bg-[#0D1426]/85 px-5 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs">
+            <span
+              className={`font-semibold ${
+                curriculumMeta.connectionStatus === "connected"
+                  ? "text-emerald-600 dark:text-emerald-400"
+                  : curriculumMeta.connectionStatus === "offline"
+                    ? "text-amber-600 dark:text-amber-400"
+                    : curriculumMeta.connectionStatus === "error"
+                      ? "text-rose-600 dark:text-rose-400"
+                      : "text-slate-600 dark:text-slate-300"
+              }`}
+            >
+              CBSE Sync:{" "}
+              {curriculumMeta.connectionStatus === "connected"
+                ? "Verified"
+                : curriculumMeta.connectionStatus === "offline"
+                  ? "Offline (Cached)"
+                  : curriculumMeta.connectionStatus === "error"
+                    ? "Error"
+                    : "Not Checked"}
+            </span>
+            <span className="text-slate-400">·</span>
+            <span className="font-mono text-slate-600 dark:text-slate-300">
+              {curriculumMeta.academicYear} ·{" "}
+              {curriculumMeta.localCurriculumVersion ?? "Placeholder baseline"}
+            </span>
+            {pendingCurriculumUpdatesCount > 0 ? (
+              <>
+                <span className="text-slate-400">·</span>
+                <span className="font-medium text-amber-600 dark:text-amber-400">
+                  {pendingCurriculumUpdatesCount} update
+                  {pendingCurriculumUpdatesCount === 1 ? "" : "s"} awaiting approval
+                </span>
+              </>
+            ) : null}
+          </div>
+
+          <div className="flex items-center gap-2 shrink-0">
+            {onRefreshCurriculum ? (
+              <button
+                type="button"
+                disabled={isRefreshingCurriculum}
+                onClick={() => void onRefreshCurriculum()}
+                className="px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50 transition-colors whitespace-nowrap"
+              >
+                {isRefreshingCurriculum ? "Checking..." : "Refresh CBSE"}
+              </button>
+            ) : null}
+            <button
+              type="button"
+              onClick={() => onNavigateTab("curriculum")}
+              className="inline-flex items-center gap-1 text-xs font-medium text-sky-600 dark:text-sky-400 hover:underline whitespace-nowrap"
+            >
+              <span>{pendingCurriculumUpdatesCount > 0 ? "Review Updates" : "Curriculum Monitor"}</span>
+              <ArrowRight className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        </section>
+      ) : null}
+
+      {/* Adaptive Intelligence HUD: Hybrid Academic Level + Recommended Next Action + Practice Summary */}
+      <section className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+        {/* Hybrid Academic Standing */}
+        <div className="lg:col-span-5 bg-white/95 dark:bg-[#0D1426]/90 backdrop-blur-sm border border-slate-200/90 dark:border-slate-800/90 rounded-2xl p-6 space-y-4">
+          <div className="flex items-start justify-between gap-3">
+            <div>
+              <div className="inline-flex items-center gap-1.5 text-xs font-medium text-violet-700 dark:text-violet-400">
+                <GraduationCap className="w-4 h-4" />
+                <span>Hybrid Academic Standing</span>
+              </div>
+              <h3 className="font-display text-lg font-bold text-slate-900 dark:text-slate-50 mt-1">
+                Level {snapshot.progression.currentLevel} ·{" "}
+                {snapshot.progression.currentRule.title}
+              </h3>
+              <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                {snapshot.progression.currentRule.subtitle} · Separate from RPG XP Rank
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => onNavigateTab("academic")}
+              className="inline-flex items-center gap-1 text-xs font-medium text-sky-600 dark:text-sky-400 hover:underline whitespace-nowrap shrink-0"
+            >
+              <span>Requirements</span>
+              <ArrowRight className="w-3.5 h-3.5" />
+            </button>
+          </div>
+
+          <div className="grid grid-cols-3 gap-2.5 text-center">
+            <div className="p-2.5 rounded-xl bg-slate-50 dark:bg-[#080D1B] border border-slate-200/80 dark:border-slate-800/90">
+              <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                Syllabus
+              </div>
+              <div className="font-mono tabular-nums text-sm font-semibold text-slate-900 dark:text-slate-100 mt-0.5">
+                {snapshot.progression.syllabusCompletionPercent}%
+              </div>
+            </div>
+            <div className="p-2.5 rounded-xl bg-slate-50 dark:bg-[#080D1B] border border-slate-200/80 dark:border-slate-800/90">
+              <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                Mastery
+              </div>
+              <div className="font-mono tabular-nums text-sm font-semibold text-sky-700 dark:text-sky-400 mt-0.5">
+                {snapshot.progression.demonstratedMasteryPercent !== null
+                  ? `${snapshot.progression.demonstratedMasteryPercent}%`
+                  : "No data"}
+              </div>
+            </div>
+            <div className="p-2.5 rounded-xl bg-slate-50 dark:bg-[#080D1B] border border-slate-200/80 dark:border-slate-800/90">
+              <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                Subjects
+              </div>
+              <div className="font-mono tabular-nums text-sm font-semibold text-slate-900 dark:text-slate-100 mt-0.5">
+                {snapshot.progression.coveredSubjectsCount}/6
+              </div>
+            </div>
+          </div>
+
+          {snapshot.progression.nextRule ? (
+            <div className="space-y-2 pt-1">
+              <div className="flex items-center justify-between text-xs">
+                <span className="text-slate-600 dark:text-slate-300 font-medium">
+                  Next: Lv.{snapshot.progression.nextRule.level} ·{" "}
+                  {snapshot.progression.nextRule.title}
+                </span>
+                <span className="font-mono tabular-nums text-sky-600 dark:text-sky-400 font-semibold">
+                  {snapshot.progression.progressTowardNextPercent}%
+                </span>
+              </div>
+              <div className="w-full h-1.5 bg-slate-100 dark:bg-slate-900 rounded-full overflow-hidden">
+                <div
+                  className="h-full rounded-full bg-gradient-to-r from-violet-500 to-sky-400 transition-[width] duration-500"
+                  style={{ width: `${snapshot.progression.progressTowardNextPercent}%` }}
+                />
+              </div>
+              {snapshot.progression.blockedReason ? (
+                <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                  {snapshot.progression.blockedReason}
+                </p>
+              ) : null}
+              <div className="flex flex-wrap items-center gap-2 pt-1">
+                {snapshot.progression.nextRule.requiresLevelAssessment &&
+                snapshot.progression.nextLevel ? (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onStartLevelAssessment(snapshot.progression.nextLevel!)
+                    }
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg bg-violet-600 hover:bg-violet-500 text-white active:scale-[0.98] transition-all"
+                  >
+                    <GraduationCap className="w-3.5 h-3.5" />
+                    <span>Take Lv.{snapshot.progression.nextLevel} Assessment</span>
+                  </button>
+                ) : null}
+                <button
+                  type="button"
+                  onClick={() => onNavigateTab("profile")}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
+                >
+                  <User className="w-3.5 h-3.5" />
+                  <span>Scholar Profile</span>
+                </button>
+              </div>
+            </div>
+          ) : (
+            <div className="text-xs text-emerald-600 dark:text-emerald-400 font-medium">
+              Maximum hybrid academic level achieved. Keep maintaining accuracy and spaced reviews.
+            </div>
+          )}
+        </div>
+
+        {/* Recommended Next Chapter + Practice Performance Summary */}
+        <div className="lg:col-span-7 bg-white/95 dark:bg-[#0D1426]/90 backdrop-blur-sm border border-slate-200/90 dark:border-slate-800/90 rounded-2xl p-6 flex flex-col justify-between gap-4">
+          <div className="flex items-start justify-between gap-3">
+            <div>
+              <div className="inline-flex items-center gap-1.5 text-xs font-medium text-sky-700 dark:text-sky-400">
+                <Sparkles className="w-4 h-4" />
+                <span>Recommended Next Action & Practice Telemetry</span>
+              </div>
+              {snapshot.recommendedNextChapter ? (
+                <>
+                  <h3 className="font-display text-lg font-bold text-slate-900 dark:text-slate-50 mt-1">
+                    {snapshot.recommendedNextChapter.chapterTitle}
+                  </h3>
+                  <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                    {getSubjectById(snapshot.recommendedNextChapter.subjectId, subjects).name} ·{" "}
+                    {snapshot.recommendedNextChapter.nextActionLabel} ·{" "}
+                    {snapshot.recommendedNextChapter.recommendedQuestionCount} Qs (
+                    {snapshot.recommendedNextChapter.recommendedDifficulty} ·{" "}
+                    {snapshot.recommendedNextChapter.recommendedQuestionType})
+                  </p>
+                </>
+              ) : (
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+                  Add chapters or start Question Forge practice to generate adaptive recommendations.
+                </p>
+              )}
+            </div>
+            <button
+              type="button"
+              onClick={() => onNavigateTab("questions")}
+              className="inline-flex items-center gap-1 text-xs font-medium text-sky-600 dark:text-sky-400 hover:underline whitespace-nowrap shrink-0"
+            >
+              <span>Question Forge</span>
+              <ArrowRight className="w-3.5 h-3.5" />
+            </button>
+          </div>
+
+          {snapshot.recommendedNextChapter ? (
+            <div className="p-3.5 rounded-xl bg-slate-50/90 dark:bg-[#080D1B]/85 border border-slate-200/80 dark:border-slate-800/90 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="text-xs text-slate-600 dark:text-slate-300 space-y-1">
+                <div>
+                  {snapshot.recommendedNextChapter.reasons[0] ??
+                    "Selected by central academic priority scoring."}
+                </div>
+                {snapshot.recommendedNextChapter.topicsRequiringAttention.length > 0 ? (
+                  <div className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
+                    Focus topics:{" "}
+                    {snapshot.recommendedNextChapter.topicsRequiringAttention
+                      .slice(0, 3)
+                      .join(", ")}
+                  </div>
+                ) : null}
+              </div>
+              {recommendedChapterRecord ? (
+                <button
+                  type="button"
+                  onClick={() =>
+                    onPracticeChapter(
+                      recommendedChapterRecord,
+                      snapshot.recommendedNextChapter?.topicsRequiringAttention[0]
+                    )
+                  }
+                  className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium rounded-lg bg-sky-600 hover:bg-sky-500 text-white active:scale-[0.98] transition-all whitespace-nowrap shrink-0 self-start sm:self-auto"
+                >
+                  <Sparkles className="w-3.5 h-3.5" />
+                  <span>Start Recommended Practice</span>
+                </button>
+              ) : null}
+            </div>
+          ) : null}
+
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+            <div className="p-3 rounded-xl bg-slate-50/90 dark:bg-[#080D1B]/85 border border-slate-200/80 dark:border-slate-800/90">
+              <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                Questions Attempted
+              </div>
+              <div className="font-mono tabular-nums text-base font-semibold text-slate-900 dark:text-slate-100 mt-0.5">
+                {snapshot.practiceSummary.totalQuestionsAttempted}
+              </div>
+            </div>
+            <div className="p-3 rounded-xl bg-slate-50/90 dark:bg-[#080D1B]/85 border border-slate-200/80 dark:border-slate-800/90">
+              <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                Overall Accuracy
+              </div>
+              <div className="font-mono tabular-nums text-base font-semibold text-sky-700 dark:text-sky-400 mt-0.5">
+                {snapshot.practiceSummary.overallAccuracyPercent !== null
+                  ? `${snapshot.practiceSummary.overallAccuracyPercent}%`
+                  : "No data"}
+              </div>
+            </div>
+            <div className="p-3 rounded-xl bg-slate-50/90 dark:bg-[#080D1B]/85 border border-slate-200/80 dark:border-slate-800/90">
+              <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                Open Mistakes
+              </div>
+              <div className="font-mono tabular-nums text-base font-semibold text-rose-600 dark:text-rose-400 mt-0.5">
+                {snapshot.practiceSummary.uncorrectedMistakes}
+              </div>
+            </div>
+            <div className="p-3 rounded-xl bg-slate-50/90 dark:bg-[#080D1B]/85 border border-slate-200/80 dark:border-slate-800/90">
+              <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                Assessments Done
+              </div>
+              <div className="font-mono tabular-nums text-base font-semibold text-amber-600 dark:text-amber-400 mt-0.5">
+                {snapshot.practiceSummary.totalAssessmentsCompleted}
+              </div>
+            </div>
+          </div>
+
+          {snapshot.unlockNotifications.length > 0 ? (
+            <div className="flex flex-wrap items-center gap-2 pt-1 text-[11px] text-emerald-700 dark:text-emerald-300">
+              <Unlock className="w-3.5 h-3.5 shrink-0" />
+              <span>
+                Recent unlock:{" "}
+                {snapshot.unlockNotifications[0].chapter.title} (
+                {snapshot.unlockNotifications[0].unlock.method.replace("_", " ")})
+              </span>
+            </div>
+          ) : null}
+        </div>
+      </section>
+
+      {/* Today's Planned Tasks & Permanent Daily Revision Block */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
         {/* Today's Planned Study Tasks */}
         <section className="lg:col-span-6 bg-white/95 dark:bg-[#0D1426]/90 backdrop-blur-sm border border-slate-200/90 dark:border-slate-800/90 rounded-2xl p-6 space-y-4">
@@ -802,90 +1113,19 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
           )}
         </section>
 
-        {/* Upcoming & Overdue Revisions */}
-        <section className="lg:col-span-6 bg-white/95 dark:bg-[#0D1426]/90 backdrop-blur-sm border border-slate-200/90 dark:border-slate-800/90 rounded-2xl p-6 space-y-4">
-          <div className="flex items-center justify-between gap-3">
-            <div>
-              <h3 className="font-display text-base font-semibold text-slate-900 dark:text-slate-100">
-                Spaced Revision Queue
-              </h3>
-              <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 font-mono tabular-nums">
-                {revisionSchedule.overdue.length} overdue ·{" "}
-                {revisionSchedule.dueToday.length} due today ·{" "}
-                {revisionSchedule.upcoming.length} upcoming
-              </p>
-            </div>
-            <button
-              type="button"
-              onClick={() => onNavigateTab("revisions")}
-              className="inline-flex items-center gap-1 text-xs font-medium text-sky-600 dark:text-sky-400 hover:underline whitespace-nowrap shrink-0"
-            >
-              <span>Open Revisions</span>
-              <ArrowRight className="w-3.5 h-3.5" />
-            </button>
-          </div>
-
-          {priorityRevisions.length === 0 ? (
-            <div className="py-6 text-center space-y-2 text-xs text-slate-500 dark:text-slate-400">
-              <CalendarClock className="w-5 h-5 mx-auto text-slate-400" />
-              <p>No active spaced revisions scheduled yet.</p>
-              <button
-                type="button"
-                onClick={() => onNavigateTab("revisions")}
-                className="px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
-              >
-                Schedule Chapter Revision
-              </button>
-            </div>
-          ) : (
-            <div className="divide-y divide-slate-200/80 dark:divide-slate-800/80">
-              {priorityRevisions.map(({ item, tag, urgent }) => {
-                const subj = getSubjectById(item.subjectId, subjects);
-                const theme = getSubjectVisualTheme(item.subjectId);
-                return (
-                  <div
-                    key={item.id}
-                    className="py-3 first:pt-0 last:pb-0 flex items-center justify-between gap-3"
-                  >
-                    <div className="min-w-0">
-                      <div className="flex items-center gap-2 text-xs">
-                        <span className={`font-semibold ${theme.textClass}`}>
-                          {subj.shortName}
-                        </span>
-                        <span aria-hidden="true" className="text-slate-400">
-                          ·
-                        </span>
-                        <span
-                          className={`font-mono ${
-                            urgent
-                              ? "text-rose-600 dark:text-rose-400 font-semibold"
-                              : "text-slate-500 dark:text-slate-400"
-                          }`}
-                        >
-                          {tag}
-                        </span>
-                        <span className="text-slate-400">
-                          · Cycle {item.cycleIndex + 1}/5 ({item.intervalDays}d)
-                        </span>
-                      </div>
-                      <div className="text-sm font-medium text-slate-900 dark:text-slate-100 truncate mt-0.5">
-                        {item.chapterTitle}
-                      </div>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => completeRevisionItem({ revisionId: item.id })}
-                      className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium rounded-lg bg-sky-600 hover:bg-sky-500 text-white whitespace-nowrap shrink-0"
-                    >
-                      <CheckCircle2 className="w-3.5 h-3.5" />
-                      <span>Reviewed</span>
-                    </button>
-                  </div>
-                );
-              })}
-            </div>
-          )}
-        </section>
+        {/* Permanent Daily Revision Block */}
+        <div className="lg:col-span-6">
+          <DailyRevisionBlock
+            snapshot={snapshot}
+            subjects={subjects}
+            revisions={revisions}
+            mistakes={mistakes}
+            exams={exams}
+            compact
+            onPracticeChapter={onPracticeChapter}
+            onOpenRevisionsTab={() => onNavigateTab("revisions")}
+          />
+        </div>
       </div>
 
       {/* Subject Mastery Arcs */}
@@ -896,7 +1136,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
               Subject Mastery Arcs
             </h3>
             <p className="text-sm text-slate-500 dark:text-slate-400">
-              {ACADEMIC_YEAR} · Live IndexedDB mastery across all six subjects
+              {curriculumMeta?.academicYear || ACADEMIC_YEAR} · Live IndexedDB mastery across all six subjects
               {placeholderCount > 0
                 ? ` (${placeholderCount} placeholder ${placeholderCount === 1 ? "slot" : "slots"})`
                 : ""}
@@ -922,7 +1162,11 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
                   </div>
                   <div className="text-xs text-slate-600 dark:text-slate-400 font-mono tabular-nums">
                     {stats.masteredChapters}/{stats.totalChapters} mastered ·{" "}
-                    {stats.inProgressChapters} active
+                    {stats.inProgressChapters} active ·{" "}
+                    {subjectSummaryMap.get(subject.id)?.demonstratedMasteryPercent !== null &&
+                    subjectSummaryMap.get(subject.id)?.demonstratedMasteryPercent !== undefined
+                      ? `${subjectSummaryMap.get(subject.id)?.demonstratedMasteryPercent}% mastery`
+                      : "No mastery data"}
                   </div>
 
                   {/* Animated subject accent progress bar */}

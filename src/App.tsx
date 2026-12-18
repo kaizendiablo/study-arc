@@ -1,20 +1,25 @@
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useLiveQuery } from "dexie-react-hooks";
 import {
   Award,
   BookOpen,
   CalendarClock,
   Clock,
+  Globe,
+  GraduationCap,
   LayoutDashboard,
   ListChecks,
   Menu,
   Moon,
   Play,
+  Sparkles,
   Sun,
+  User,
   X,
 } from "lucide-react";
 import { ACADEMIC_YEAR, SUBJECTS } from "./data/curriculum";
 import type {
+  AcademicLevelNumber,
   ActiveTab,
   ChapterRecord,
   FocusMode,
@@ -27,7 +32,24 @@ import {
   db,
   initializeStudyDatabase,
   logStudySession,
+  recordCurriculumCheckState,
+  recordProgressionTransitionIfChanged,
+  syncCurriculumFromManifest,
 } from "./db/studyArcDb";
+import {
+  createInitialCurriculumMeta,
+  createInitialSourceFetchStates,
+} from "./curriculum/curriculumSyncEngine";
+import {
+  fetchCurriculumManifestWithCache,
+  getConfiguredManifestUrl,
+  triggerServerLiveCheck,
+} from "./curriculum/manifestClient";
+import { buildCentralAcademicSnapshot } from "./academic/academicEngine";
+import {
+  createDefaultProgressionPolicy,
+  createDefaultStudentProfile,
+} from "./academic/academicProgression";
 import {
   getOverallReadinessFromChapters,
   getRankForXp,
@@ -38,10 +60,17 @@ import {
 import { calculateStudyStreak } from "./utils/streakEngine";
 import { getSubjectVisualTheme } from "./utils/subjectTheme";
 import { getPlayerLevelInfo } from "./utils/xpEngine";
+import { AcademicLevelView } from "./components/AcademicLevelView";
+import { CurriculumIntelligenceView } from "./components/CurriculumIntelligenceView";
 import { OverviewView } from "./components/OverviewView";
 import { PlannerView } from "./components/PlannerView";
+import {
+  QuestionForgeView,
+  type QuestionForgeLaunchContext,
+} from "./components/QuestionForgeView";
 import { SyllabusView } from "./components/SyllabusView";
 import { RevisionsView } from "./components/RevisionsView";
+import { StudentProfileView } from "./components/StudentProfileView";
 import {
   FocusTimerView,
   type FocusLaunchPlan,
@@ -54,10 +83,15 @@ const EMPTY_PROGRESS: ProgressRecord = {
   streakDays: 0,
   longestStreakDays: 0,
   lastStudyDate: null,
-  schemaVersion: 4,
+  schemaVersion: 6,
   activities: [],
   updatedAt: "",
 };
+
+const DEFAULT_PROFILE_FALLBACK = createDefaultStudentProfile(120);
+const DEFAULT_POLICY_FALLBACK = createDefaultProgressionPolicy();
+const DEFAULT_CURRICULUM_META = createInitialCurriculumMeta();
+const DEFAULT_CURRICULUM_SOURCES = createInitialSourceFetchStates();
 
 export function App() {
   const [preferences, setPreferences] = useState<UserPreferences>(() =>
@@ -71,6 +105,8 @@ export function App() {
   const [focusLaunchPlan, setFocusLaunchPlan] = useState<FocusLaunchPlan | null>(
     null
   );
+  const [questionLaunchContext, setQuestionLaunchContext] =
+    useState<QuestionForgeLaunchContext | null>(null);
   const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
   const [rewardToast, setRewardToast] = useState<{
     id: number;
@@ -79,7 +115,15 @@ export function App() {
     isLevelOrRankUp: boolean;
   } | null>(null);
 
+  const [isRefreshingCurriculum, setIsRefreshingCurriculum] = useState(false);
+  const [curriculumRefreshNotice, setCurriculumRefreshNotice] = useState<{
+    type: "success" | "warning" | "error";
+    message: string;
+  } | null>(null);
+
   const baselineLoadedRef = useRef(false);
+  const startupCurriculumSyncRef = useRef(false);
+  const curriculumRefreshLockRef = useRef(false);
   const prevXpRef = useRef<number>(0);
   const prevLevelRef = useRef<number>(1);
   const prevRankLevelRef = useRef<number>(1);
@@ -150,6 +194,310 @@ export function App() {
   const progress =
     useLiveQuery(() => db.progress.get("main"), [], EMPTY_PROGRESS) ??
     EMPTY_PROGRESS;
+
+  // Phase 4 live queries
+  const studentProfile =
+    useLiveQuery(
+      () => db.studentProfile.get("main"),
+      [],
+      DEFAULT_PROFILE_FALLBACK
+    ) ?? DEFAULT_PROFILE_FALLBACK;
+  const progressionPolicy =
+    useLiveQuery(
+      () => db.progressionPolicy.get("default"),
+      [],
+      DEFAULT_POLICY_FALLBACK
+    ) ?? DEFAULT_POLICY_FALLBACK;
+  const academicProgressionHistory =
+    useLiveQuery(
+      () => db.academicProgressionHistory.orderBy("achievedAt").reverse().toArray(),
+      [],
+      []
+    ) ?? [];
+  const exams =
+    useLiveQuery(() => db.exams.orderBy("examDate").toArray(), [], []) ?? [];
+  const chapterDependencies =
+    useLiveQuery(() => db.chapterDependencies.toArray(), [], []) ?? [];
+  const prerequisiteUnlocks =
+    useLiveQuery(() => db.prerequisiteUnlocks.toArray(), [], []) ?? [];
+  const questions =
+    useLiveQuery(() => db.questions.orderBy("createdAt").reverse().toArray(), [], []) ??
+    [];
+  const questionAttempts =
+    useLiveQuery(
+      () => db.questionAttempts.orderBy("attemptedAt").reverse().toArray(),
+      [],
+      []
+    ) ?? [];
+  const assessmentResults =
+    useLiveQuery(
+      () => db.assessmentResults.orderBy("completedAt").reverse().toArray(),
+      [],
+      []
+    ) ?? [];
+  const mistakes =
+    useLiveQuery(() => db.mistakes.orderBy("createdAt").reverse().toArray(), [], []) ??
+    [];
+  const scheduleRecommendations =
+    useLiveQuery(
+      () => db.scheduleRecommendations.orderBy("createdAt").reverse().toArray(),
+      [],
+      []
+    ) ?? [];
+
+  // Phase 4.1 Curriculum Intelligence live queries
+  const curriculumMeta =
+    useLiveQuery(
+      () => db.curriculumMeta.get("main"),
+      [],
+      DEFAULT_CURRICULUM_META
+    ) ?? DEFAULT_CURRICULUM_META;
+  const curriculumSources =
+    useLiveQuery(
+      () => db.curriculumSources.toArray(),
+      [],
+      DEFAULT_CURRICULUM_SOURCES
+    ) ?? DEFAULT_CURRICULUM_SOURCES;
+  const curriculumPendingUpdates =
+    useLiveQuery(
+      () =>
+        db.curriculumPendingUpdates
+          .toArray()
+          .then((rows) =>
+            rows.sort((a, b) =>
+              (b.detectedAt ?? "").localeCompare(a.detectedAt ?? "")
+            )
+          ),
+      [],
+      []
+    ) ?? [];
+  const curriculumUpdateHistory =
+    useLiveQuery(
+      () =>
+        db.curriculumUpdateHistory
+          .toArray()
+          .then((rows) =>
+            rows.sort((a, b) =>
+              (b.recordedAt ?? "").localeCompare(a.recordedAt ?? "")
+            )
+          ),
+      [],
+      []
+    ) ?? [];
+  const chapterIdMappings =
+    useLiveQuery(
+      () =>
+        db.chapterIdMappings
+          .toArray()
+          .then((rows) =>
+            rows.sort((a, b) =>
+              (b.mappedAt ?? "").localeCompare(a.mappedAt ?? "")
+            )
+          ),
+      [],
+      []
+    ) ?? [];
+
+  const runManifestCheckAndSync = useCallback(
+    async (options?: { attemptLiveServer?: boolean; force?: boolean; silent?: boolean }) => {
+      if (curriculumRefreshLockRef.current) return;
+      curriculumRefreshLockRef.current = true;
+      setIsRefreshingCurriculum(true);
+
+      try {
+        const latestMeta =
+          (await db.curriculumMeta.get("main")) ?? createInitialCurriculumMeta();
+        const manifestUrl = getConfiguredManifestUrl();
+
+        if (options?.attemptLiveServer) {
+          const live = await triggerServerLiveCheck(latestMeta.localCurriculumVersion);
+          if (live.available && live.anyNetworkSuccess && live.manifest) {
+            const syncRes = await syncCurriculumFromManifest({
+              manifest: live.manifest,
+              manifestUrl: "/api/curriculum/manifest",
+              force: options.force,
+            });
+            setCurriculumRefreshNotice({
+              type: live.failures.length > 0 ? "warning" : "success",
+              message: syncRes.skippedDuplicate
+                ? `Official CBSE check complete — curriculum ${syncRes.manifestVersion} is up to date.${live.failures.length > 0 ? ` (${live.failures.length} non-fatal source warning)` : ""}`
+                : `Synchronized official CBSE ${syncRes.academicYear} (${syncRes.manifestVersion}): ${syncRes.appliedCount} Category A applied, ${syncRes.awaitingApprovalCount} awaiting approval.`,
+            });
+            return;
+          }
+          if (live.available && !live.anyNetworkSuccess) {
+            if (!latestMeta.localCurriculumVersion && live.manifest) {
+              await syncCurriculumFromManifest({
+                manifest: live.manifest,
+                manifestUrl: "/api/curriculum/manifest",
+                force: false,
+              });
+            }
+            const errMsg =
+              live.error ??
+              "Official cbseacademic.nic.in sources did not respond. Using cached verified manifest.";
+            await recordCurriculumCheckState({
+              connectionStatus: "offline",
+              manifestUrl: "/api/curriculum/manifest",
+              error: errMsg,
+            });
+            setCurriculumRefreshNotice({
+              type: "warning",
+              message: errMsg,
+            });
+            return;
+          }
+        }
+
+        const outcome = await fetchCurriculumManifestWithCache({
+          manifestUrl,
+          previousEtag: options?.force ? null : latestMeta.lastManifestEtag,
+        });
+
+        if (outcome.status === "updated") {
+          const syncRes = await syncCurriculumFromManifest({
+            manifest: outcome.manifest,
+            manifestUrl: outcome.manifestUrl,
+            etag: outcome.etag,
+            force: options?.force,
+          });
+          if (!options?.silent || !syncRes.skippedDuplicate) {
+            setCurriculumRefreshNotice({
+              type: "success",
+              message: syncRes.skippedDuplicate
+                ? `Curriculum manifest ${syncRes.manifestVersion} verified (no structural changes).`
+                : `Verified CBSE ${syncRes.academicYear} (${syncRes.manifestVersion}) synced: ${syncRes.appliedCount} Category A changes applied, ${syncRes.awaitingApprovalCount} pending review.`,
+            });
+          }
+        } else if (outcome.status === "not_modified") {
+          await recordCurriculumCheckState({
+            connectionStatus: "connected",
+            manifestUrl: outcome.manifestUrl,
+            etag: outcome.etag,
+            error: null,
+          });
+          if (!options?.silent) {
+            setCurriculumRefreshNotice({
+              type: "success",
+              message: "Up to date — CBSE curriculum manifest unchanged (HTTP 304 Not Modified).",
+            });
+          }
+        } else {
+          await recordCurriculumCheckState({
+            connectionStatus: outcome.status,
+            manifestUrl: outcome.manifestUrl,
+            error: outcome.error,
+          });
+          if (!options?.silent) {
+            setCurriculumRefreshNotice({
+              type: outcome.status === "offline" ? "warning" : "error",
+              message: outcome.error,
+            });
+          }
+        }
+      } catch (err) {
+        const message =
+          err instanceof Error ? err.message : "Unexpected curriculum sync failure.";
+        await recordCurriculumCheckState({
+          connectionStatus: "error",
+          manifestUrl: getConfiguredManifestUrl(),
+          error: message,
+        }).catch(() => undefined);
+        if (!options?.silent) {
+          setCurriculumRefreshNotice({
+            type: "error",
+            message,
+          });
+        }
+      } finally {
+        curriculumRefreshLockRef.current = false;
+        setIsRefreshingCurriculum(false);
+      }
+    },
+    []
+  );
+
+  // Automatic startup curriculum manifest check (runs once after DB hydration; graceful offline fallback)
+  useEffect(() => {
+    if (!dbReady || startupCurriculumSyncRef.current) return;
+    startupCurriculumSyncRef.current = true;
+    void runManifestCheckAndSync({
+      attemptLiveServer: false,
+      force: false,
+      silent: true,
+    });
+  }, [dbReady, runManifestCheckAndSync]);
+
+  const centralSnapshot = useMemo(
+    () =>
+      buildCentralAcademicSnapshot({
+        profile: studentProfile,
+        policy: progressionPolicy,
+        subjects,
+        chapters,
+        dependencies: chapterDependencies,
+        unlocks: prerequisiteUnlocks,
+        questions,
+        questionAttempts,
+        assessmentResults,
+        mistakes,
+        sessions,
+        revisions,
+        practiceLogs,
+        tasks,
+        exams,
+        progress,
+        preferences,
+      }),
+    [
+      studentProfile,
+      progressionPolicy,
+      subjects,
+      chapters,
+      chapterDependencies,
+      prerequisiteUnlocks,
+      questions,
+      questionAttempts,
+      assessmentResults,
+      mistakes,
+      sessions,
+      revisions,
+      practiceLogs,
+      tasks,
+      exams,
+      progress,
+      preferences,
+    ]
+  );
+
+  // Record hybrid academic progression milestones persistently when earned
+  useEffect(() => {
+    if (!dbReady || chapters.length === 0) return;
+    const latestLoggedLevel = academicProgressionHistory[0]?.toLevel ?? 1;
+    if (centralSnapshot.progression.currentLevel > latestLoggedLevel) {
+      const hasLevelPass = centralSnapshot.progression.passedLevelAssessments.includes(
+        centralSnapshot.progression.currentLevel
+      );
+      void recordProgressionTransitionIfChanged({
+        currentLevel: centralSnapshot.progression.currentLevel,
+        currentTitle: centralSnapshot.progression.currentRule.title,
+        syllabusCompletionPercent:
+          centralSnapshot.progression.syllabusCompletionPercent,
+        demonstratedMasteryPercent:
+          centralSnapshot.progression.demonstratedMasteryPercent,
+        trigger: hasLevelPass ? "level_assessment" : "milestone_reached",
+      });
+    }
+  }, [
+    dbReady,
+    chapters.length,
+    academicProgressionHistory,
+    centralSnapshot.progression.currentLevel,
+    centralSnapshot.progression.currentRule.title,
+    centralSnapshot.progression.syllabusCompletionPercent,
+    centralSnapshot.progression.demonstratedMasteryPercent,
+    centralSnapshot.progression.passedLevelAssessments,
+  ]);
 
   // Detect live XP gains, player level-ups, and rank-up transitions after initial hydration
   useEffect(() => {
@@ -253,6 +601,28 @@ export function App() {
     setMobileDrawerOpen(false);
   };
 
+  const handlePracticeChapter = (chapter: ChapterRecord, topic?: string) => {
+    setQuestionLaunchContext({
+      key: Date.now(),
+      subjectId: chapter.subjectId,
+      chapterId: chapter.id,
+      topic,
+      mode: topic ? "topic_practice" : "chapter_practice",
+    });
+    setActiveTab("questions");
+    setMobileDrawerOpen(false);
+  };
+
+  const handleStartLevelAssessment = (targetLevel: AcademicLevelNumber) => {
+    setQuestionLaunchContext({
+      key: Date.now(),
+      mode: "level_assessment",
+      targetLevel,
+    });
+    setActiveTab("questions");
+    setMobileDrawerOpen(false);
+  };
+
   const rank = getRankForXp(progress.xp);
   const levelInfo = getPlayerLevelInfo(progress.xp);
   const readiness = getOverallReadinessFromChapters(subjects, chapters);
@@ -266,16 +636,27 @@ export function App() {
     id: ActiveTab;
     label: string;
     icon: React.ComponentType<{ className?: string }>;
+    badgeCount?: number;
   }> = [
     { id: "overview", label: "Overview", icon: LayoutDashboard },
     { id: "planner", label: "Planner", icon: ListChecks },
     { id: "syllabus", label: "Syllabus", icon: BookOpen },
+    { id: "questions", label: "Question Forge", icon: Sparkles },
     { id: "revisions", label: "Revisions", icon: CalendarClock },
     { id: "focus", label: "Focus Timer", icon: Clock },
+    { id: "academic", label: "Academic Level", icon: GraduationCap },
+    {
+      id: "curriculum",
+      label: "Curriculum Sync",
+      icon: Globe,
+      badgeCount: curriculumPendingUpdates.length,
+    },
+    { id: "profile", label: "Profile", icon: User },
   ];
 
   const activeTabTitle =
     navItems.find((n) => n.id === activeTab)?.label ?? "Overview";
+  const displayAcademicYear = curriculumMeta.academicYear || ACADEMIC_YEAR;
 
   const renderSidebarBody = (onNavigate?: () => void) => (
     <>
@@ -347,7 +728,12 @@ export function App() {
               }`}
             >
               <Icon className="w-4 h-4 shrink-0" />
-              <span>{item.label}</span>
+              <span className="flex-1 text-left">{item.label}</span>
+              {item.badgeCount && item.badgeCount > 0 ? (
+                <span className="px-1.5 py-0.5 text-[10px] font-mono font-semibold rounded bg-amber-500/15 text-amber-600 dark:text-amber-400">
+                  {item.badgeCount}
+                </span>
+              ) : null}
             </button>
           );
         })}
@@ -355,7 +741,7 @@ export function App() {
 
       <div className="px-4 pt-4 pb-3 border-t border-slate-200/80 dark:border-slate-800/80 mt-2 overflow-y-auto">
         <p className="text-xs font-medium text-slate-500 dark:text-slate-400 px-1 mb-2">
-          {ACADEMIC_YEAR}
+          {displayAcademicYear}
         </p>
         <div className="space-y-1">
           {subjects.map((subj) => {
@@ -391,17 +777,24 @@ export function App() {
       </div>
 
       <div className="mt-auto p-4 border-t border-slate-200/80 dark:border-slate-800/80 flex items-center justify-between gap-2.5">
-        <div className="flex items-center gap-2.5 min-w-0">
+        <button
+          type="button"
+          onClick={() => {
+            setActiveTab("profile");
+            onNavigate?.();
+          }}
+          className="flex items-center gap-2.5 min-w-0 text-left hover:opacity-85 transition-opacity"
+        >
           <RankEmblem level={rank.level} size={36} />
           <div className="min-w-0">
             <div className="text-xs font-semibold text-slate-900 dark:text-slate-100 truncate">
-              Lv.{levelInfo.level} · {rank.title}
+              {studentProfile.name} · {centralSnapshot.progression.currentRule.title}
             </div>
             <div className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
               {progress.xp} XP · {readiness}% Arc
             </div>
           </div>
-        </div>
+        </button>
 
         <button
           type="button"
@@ -466,7 +859,7 @@ export function App() {
             </span>
             <span className="lg:hidden text-slate-300 dark:text-slate-700">/</span>
             <span className="text-sm font-medium text-slate-600 dark:text-slate-300 whitespace-nowrap truncate">
-              {ACADEMIC_YEAR} <span aria-hidden="true">·</span> {activeTabTitle}
+              {displayAcademicYear} <span aria-hidden="true">·</span> {activeTabTitle}
             </span>
           </div>
 
@@ -549,19 +942,34 @@ export function App() {
             <div key={activeTab} className="animate-panel-enter">
               {activeTab === "overview" ? (
                 <OverviewView
+                  snapshot={centralSnapshot}
                   subjects={subjects}
                   chapters={chapters}
                   sessions={sessions}
                   tasks={tasks}
                   revisions={revisions}
+                  mistakes={mistakes}
+                  exams={exams}
                   xpTransactions={xpTransactions}
                   practiceLogs={practiceLogs}
                   progress={progress}
                   preferences={preferences}
+                  curriculumMeta={curriculumMeta}
+                  pendingCurriculumUpdatesCount={curriculumPendingUpdates.length}
+                  isRefreshingCurriculum={isRefreshingCurriculum}
+                  onRefreshCurriculum={() =>
+                    runManifestCheckAndSync({
+                      attemptLiveServer: true,
+                      force: false,
+                      silent: false,
+                    })
+                  }
                   onSelectSubject={handleSelectSubject}
                   onNavigateTab={setActiveTab}
                   onStartFocusOnChapter={handleStartFocusOnChapter}
                   onStartFocusFromTask={handleStartFocusFromTask}
+                  onPracticeChapter={handlePracticeChapter}
+                  onStartLevelAssessment={handleStartLevelAssessment}
                   onUpdateExamDate={(boardExamDate) =>
                     setPreferences((prev) => ({ ...prev, boardExamDate }))
                   }
@@ -577,24 +985,48 @@ export function App() {
 
               {activeTab === "planner" ? (
                 <PlannerView
+                  snapshot={centralSnapshot}
                   subjects={subjects}
                   chapters={chapters}
                   tasks={tasks}
+                  revisions={revisions}
+                  mistakes={mistakes}
+                  exams={exams}
+                  recommendations={scheduleRecommendations}
                   onStartFocusFromTask={handleStartFocusFromTask}
+                  onPracticeChapter={handlePracticeChapter}
+                  onOpenRevisionsTab={() => setActiveTab("revisions")}
                 />
               ) : null}
 
               {activeTab === "syllabus" ? (
                 <SyllabusView
+                  snapshot={centralSnapshot}
                   subjects={subjects}
                   chapters={chapters}
                   missions={missions}
                   sessions={sessions}
                   revisions={revisions}
                   practiceLogs={practiceLogs}
+                  questions={questions}
+                  unlocks={prerequisiteUnlocks}
                   selectedSubject={syllabusSubject}
                   onSelectSubject={setSyllabusSubject}
                   onStartFocusOnChapter={handleStartFocusOnChapter}
+                  onPracticeChapter={handlePracticeChapter}
+                />
+              ) : null}
+
+              {activeTab === "questions" ? (
+                <QuestionForgeView
+                  snapshot={centralSnapshot}
+                  subjects={subjects}
+                  chapters={chapters}
+                  questions={questions}
+                  attempts={questionAttempts}
+                  assessmentResults={assessmentResults}
+                  mistakes={mistakes}
+                  launchContext={questionLaunchContext}
                 />
               ) : null}
 
@@ -614,6 +1046,57 @@ export function App() {
                   launchPlan={focusLaunchPlan}
                   sessions={sessions}
                   onLogSession={handleLogSession}
+                />
+              ) : null}
+
+              {activeTab === "academic" ? (
+                <AcademicLevelView
+                  snapshot={centralSnapshot}
+                  subjects={subjects}
+                  chapters={chapters}
+                  dependencies={chapterDependencies}
+                  progressionHistory={academicProgressionHistory}
+                  onStartLevelAssessment={handleStartLevelAssessment}
+                  onGoToQuestionForge={() => setActiveTab("questions")}
+                />
+              ) : null}
+
+              {activeTab === "curriculum" ? (
+                <CurriculumIntelligenceView
+                  meta={curriculumMeta}
+                  sources={curriculumSources}
+                  pendingUpdates={curriculumPendingUpdates}
+                  updateHistory={curriculumUpdateHistory}
+                  chapterMappings={chapterIdMappings}
+                  subjects={subjects}
+                  chapters={chapters}
+                  isRefreshing={isRefreshingCurriculum}
+                  refreshNotice={curriculumRefreshNotice}
+                  onRefreshNow={() =>
+                    runManifestCheckAndSync({
+                      attemptLiveServer: true,
+                      force: true,
+                      silent: false,
+                    })
+                  }
+                  onOpenSyllabusSubject={handleSelectSubject}
+                />
+              ) : null}
+
+              {activeTab === "profile" ? (
+                <StudentProfileView
+                  snapshot={centralSnapshot}
+                  subjects={subjects}
+                  sessions={sessions}
+                  revisions={revisions}
+                  attempts={questionAttempts}
+                  xpTransactions={xpTransactions}
+                  progressionHistory={academicProgressionHistory}
+                  progress={progress}
+                  streakDays={streakResult.currentStreak}
+                  longestStreakDays={streakResult.longestStreak}
+                  onPracticeChapter={(ch) => handlePracticeChapter(ch)}
+                  onOpenAcademicLevelView={() => setActiveTab("academic")}
                 />
               ) : null}
             </div>

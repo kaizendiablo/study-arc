@@ -17,6 +17,7 @@
     "dexie-react-hooks": "^4.4.0",
     "express": "^4.21.2",
     "lucide-react": "^0.487.0",
+    "pdfjs-dist": "^6.5.438",
     "react": "^19.0.0",
     "react-dom": "^19.0.0",
     "tailwindcss": "^4.1.4"
