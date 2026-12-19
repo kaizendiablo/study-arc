@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import {
   AlertCircle,
   ArrowRight,
@@ -44,6 +45,7 @@ import type {
   XpTransactionRecord,
 } from "../types";
 import {
+  type CompleteResetResult,
   exportBackupData,
   importBackupData,
   resetDatabaseToCleanPlaceholders,
@@ -101,6 +103,7 @@ interface OverviewViewProps {
   onUpdateDailyGoal: (minutes: number) => void;
   onUpdateStreakMinMinutes: (minutes: number) => void;
   onPreferencesRestored: (prefs: UserPreferences) => void;
+  onResetApplication?: () => Promise<CompleteResetResult>;
 }
 
 function getTimeGreeting(): string {
@@ -137,6 +140,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
   onUpdateDailyGoal,
   onUpdateStreakMinMinutes,
   onPreferencesRestored,
+  onResetApplication,
 }) => {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [backupFeedback, setBackupFeedback] = useState<{
@@ -144,6 +148,9 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
     message: string;
   } | null>(null);
   const [confirmReset, setConfirmReset] = useState(false);
+  const [isResetting, setIsResetting] = useState(false);
+  const [resetModalError, setResetModalError] = useState<string | null>(null);
+  const resettingRef = useRef(false);
   const [togglingTaskIds, setTogglingTaskIds] = useState<Set<string>>(
     () => new Set()
   );
@@ -168,7 +175,10 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
   useEffect(() => {
     if (!confirmReset) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setConfirmReset(false);
+      if (e.key === "Escape" && !resettingRef.current) {
+        setResetModalError(null);
+        setConfirmReset(false);
+      }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
@@ -410,19 +420,39 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
   };
 
   const handleResetDatabase = async () => {
+    if (resettingRef.current) return;
+    resettingRef.current = true;
+    setIsResetting(true);
+    setResetModalError(null);
+    setBackupFeedback(null);
+
     try {
-      await resetDatabaseToCleanPlaceholders();
-      setConfirmReset(false);
-      setBackupFeedback({
-        type: "success",
-        message:
-          "Reset local study database to clean CBSE 2026–27 placeholder chapters (0 XP).",
-      });
+      if (onResetApplication) {
+        await onResetApplication();
+        setConfirmReset(false);
+      } else {
+        const result = await resetDatabaseToCleanPlaceholders();
+        onPreferencesRestored(result.defaultPreferences);
+        setConfirmReset(false);
+        setBackupFeedback({
+          type: "success",
+          message:
+            result.preservedOfficialChaptersCount > 0
+              ? `Complete reset finished: cleared all personal records (0 XP) and preserved ${result.preservedOfficialChaptersCount} verified official CBSE chapters.`
+              : `Complete reset finished: cleared all personal records (0 XP) and restored ${result.restoredChaptersCount} clean starter chapters.`,
+        });
+      }
     } catch (err) {
+      const errorMessage =
+        err instanceof Error ? err.message : "Failed to reset database.";
+      setResetModalError(errorMessage);
       setBackupFeedback({
         type: "error",
-        message: err instanceof Error ? err.message : "Failed to reset database.",
+        message: `Reset did not complete: ${errorMessage}`,
       });
+    } finally {
+      resettingRef.current = false;
+      setIsResetting(false);
     }
   };
 
@@ -1435,8 +1465,12 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
 
             <button
               type="button"
-              onClick={() => setConfirmReset(true)}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 hover:border-rose-300 dark:hover:border-rose-800 active:scale-[0.98] transition-all whitespace-nowrap shrink-0"
+              disabled={isResetting}
+              onClick={() => {
+                setResetModalError(null);
+                setConfirmReset(true);
+              }}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 hover:border-rose-300 dark:hover:border-rose-800 active:scale-[0.98] transition-all whitespace-nowrap shrink-0 disabled:opacity-50 disabled:cursor-not-allowed"
             >
               <RotateCcw className="w-3.5 h-3.5" />
               <span>Reset DB</span>
@@ -1462,60 +1496,102 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
         ) : null}
       </section>
 
-      {/* Reset Database Confirmation Modal */}
-      {confirmReset ? (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="reset-db-title"
-          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/70 backdrop-blur-xs"
-          onClick={() => setConfirmReset(false)}
-        >
-          <div
-            className="animate-modal-enter w-full max-w-md rounded-2xl bg-white dark:bg-[#0D1426] border border-slate-200 dark:border-slate-700/90 p-6 space-y-4 shadow-2xl"
-            onClick={(e) => e.stopPropagation()}
-          >
+      {/* Reset Database Confirmation Modal (portaled to body so it always centers in viewport) */}
+      {confirmReset && typeof document !== "undefined"
+        ? createPortal(
+            <div
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="reset-db-title"
+              className="fixed inset-0 z-50 flex items-center justify-center p-4 overflow-y-auto bg-slate-950/70 backdrop-blur-xs"
+              onClick={() => {
+                if (!isResetting) {
+                  setResetModalError(null);
+                  setConfirmReset(false);
+                }
+              }}
+            >
+              <div
+                className="animate-modal-enter w-full max-w-md max-h-[90vh] overflow-y-auto rounded-2xl bg-white dark:bg-[#0D1426] border border-slate-200 dark:border-slate-700/90 p-6 space-y-4 shadow-2xl"
+                onClick={(e) => e.stopPropagation()}
+              >
             <div className="flex items-start justify-between gap-3">
               <div>
                 <h4
                   id="reset-db-title"
                   className="font-display text-base font-semibold text-slate-900 dark:text-slate-50"
                 >
-                  Reset Local Study Database
+                  Complete Application Reset
                 </h4>
-                <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-                  This clears all custom chapters, tasks, revisions, missions, study sessions, practice logs, and XP, restoring clean CBSE 2026–27 placeholder slots. Export a JSON backup first if you want to keep your records.
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-1.5 leading-relaxed">
+                  This permanently clears all personal data and returns Study Arc to its clean first-launch state: XP, XP ledger, study sessions, streaks, planner tasks, revisions, assessments, attempts, mistakes, bookmarks, availability profiles, commitments, daily overrides, generated schedules, progression history, curriculum sync history, custom chapters/questions, and saved preferences.
+                </p>
+                <p className="text-xs text-slate-600 dark:text-slate-300 mt-2 leading-relaxed">
+                  Verified official CBSE curriculum chapters and source metadata are preserved cleanly with all progress and notes reset to zero. Export a JSON backup first if you want to keep your records.
                 </p>
               </div>
               <button
                 type="button"
-                onClick={() => setConfirmReset(false)}
+                disabled={isResetting}
+                onClick={() => {
+                  setResetModalError(null);
+                  setConfirmReset(false);
+                }}
                 aria-label="Close confirmation dialog"
-                className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+                className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 disabled:opacity-40 disabled:cursor-not-allowed"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
 
-            <div className="flex items-center justify-end gap-2 pt-2">
+            {resetModalError ? (
+              <div
+                role="alert"
+                className="p-3 rounded-xl border bg-rose-50 dark:bg-rose-950/35 border-rose-200 dark:border-rose-800/70 text-rose-800 dark:text-rose-200 flex items-start gap-2 text-xs"
+              >
+                <AlertCircle className="w-4 h-4 mt-0.5 shrink-0" />
+                <span>Reset failed: {resetModalError}</span>
+              </div>
+            ) : null}
+
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-2">
               <button
                 type="button"
-                onClick={() => setConfirmReset(false)}
-                className="px-4 py-2 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors whitespace-nowrap"
+                disabled={isResetting}
+                onClick={handleExportJson}
+                className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-sky-200 dark:border-sky-800/70 text-sky-700 dark:text-sky-300 hover:bg-sky-50 dark:hover:bg-sky-950/40 transition-colors whitespace-nowrap disabled:opacity-50 disabled:cursor-not-allowed"
               >
-                Cancel
+                <Download className="w-3.5 h-3.5" />
+                <span>Export Backup First</span>
               </button>
-              <button
-                type="button"
-                onClick={handleResetDatabase}
-                className="px-4 py-2 text-xs font-medium rounded-lg bg-rose-600 hover:bg-rose-500 text-white active:scale-[0.98] transition-all whitespace-nowrap"
-              >
-                Confirm Reset
-              </button>
+
+              <div className="flex items-center gap-2 ml-auto">
+                <button
+                  type="button"
+                  disabled={isResetting}
+                  onClick={() => {
+                    setResetModalError(null);
+                    setConfirmReset(false);
+                  }}
+                  className="px-4 py-2 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors whitespace-nowrap disabled:opacity-50 disabled:cursor-not-allowed"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  disabled={isResetting}
+                  onClick={handleResetDatabase}
+                  className="px-4 py-2 text-xs font-medium rounded-lg bg-rose-600 hover:bg-rose-500 text-white active:scale-[0.98] transition-all whitespace-nowrap disabled:opacity-60 disabled:cursor-not-allowed"
+                >
+                  {isResetting ? "Resetting..." : "Confirm Reset"}
+                </button>
+              </div>
             </div>
-          </div>
-        </div>
-      ) : null}
+              </div>
+            </div>,
+            document.body
+          )
+        : null}
     </div>
   );
 };

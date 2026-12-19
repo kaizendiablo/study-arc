@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   CalendarClock,
@@ -549,18 +549,32 @@ export const AvailabilityManagerPanel: React.FC<AvailabilityManagerPanelProps> =
     });
   };
 
+  const planClickLockRef = useRef(false);
   const handlePlanClick = async (rescheduleMode: boolean) => {
-    const saved = await handleSaveDaily();
-    onTriggerPlanWithAvailability({
-      availability: saved,
-      rescheduleMode,
-      rescheduleTrigger:
-        rescheduleSignal !== "none"
-          ? rescheduleSignal
-          : rescheduleMode
-            ? "manual_reschedule"
-            : undefined,
-    });
+    if (planClickLockRef.current) return;
+    planClickLockRef.current = true;
+    try {
+      const saved = await handleSaveDaily();
+      const updatedBudget = calculateAvailableStudyWindow(saved).effectiveStudyBudgetMinutes;
+      setNotice({
+        type: "info",
+        text: rescheduleMode
+          ? `Saved ${formatDurationLabel(updatedBudget)} availability for ${selectedDate}. Generating pending-task reschedule preview below for approval.`
+          : `Saved ${formatDurationLabel(updatedBudget)} availability for ${selectedDate}. Generating adaptive plan preview below.`,
+      });
+      onTriggerPlanWithAvailability({
+        availability: saved,
+        rescheduleMode,
+        rescheduleTrigger:
+          rescheduleSignal !== "none"
+            ? rescheduleSignal
+            : rescheduleMode
+              ? "manual_reschedule"
+              : undefined,
+      });
+    } finally {
+      planClickLockRef.current = false;
+    }
   };
 
   const currentWeeklyTemplate =

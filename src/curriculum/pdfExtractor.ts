@@ -13,12 +13,12 @@ import {
   OFFICIAL_CBSE_SOURCE_REGISTRY,
   discoverSubjectUrlsFromPortalHtml,
   isAuthoritativeCbseUrl,
-} from "./sourceRegistry";
+} from "./sourceRegistry.ts";
 import {
   type ExtractedPdfPage,
   extractSubjectSyllabusFromPages,
-} from "./cbseParser";
-import { detectCurriculumChanges } from "./changeDetector";
+} from "./cbseParser.ts";
+import { detectCurriculumChanges } from "./changeDetector.ts";
 
 export function sha256Hex(data: Buffer | Uint8Array | string): string {
   return crypto.createHash("sha256").update(data).digest("hex");

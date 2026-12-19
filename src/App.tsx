@@ -4,6 +4,7 @@ import {
   Award,
   BookOpen,
   CalendarClock,
+  CheckCircle2,
   Clock,
   Globe,
   GraduationCap,
@@ -29,11 +30,13 @@ import type {
   UserPreferences,
 } from "./types";
 import {
+  type CompleteResetResult,
   db,
   initializeStudyDatabase,
   logStudySession,
   recordCurriculumCheckState,
   recordProgressionTransitionIfChanged,
+  resetDatabaseToCleanPlaceholders,
   syncCurriculumFromManifest,
 } from "./db/studyArcDb";
 import {
@@ -122,10 +125,13 @@ export function App() {
     type: "success" | "warning" | "error";
     message: string;
   } | null>(null);
+  const [resetEpoch, setResetEpoch] = useState(0);
+  const [resetNotice, setResetNotice] = useState<string | null>(null);
 
   const baselineLoadedRef = useRef(false);
   const startupCurriculumSyncRef = useRef(false);
   const curriculumRefreshLockRef = useRef(false);
+  const isResettingRef = useRef(false);
   const prevXpRef = useRef<number>(0);
   const prevLevelRef = useRef<number>(1);
   const prevRankLevelRef = useRef<number>(1);
@@ -312,7 +318,7 @@ export function App() {
 
   const runManifestCheckAndSync = useCallback(
     async (options?: { attemptLiveServer?: boolean; force?: boolean; silent?: boolean }) => {
-      if (curriculumRefreshLockRef.current) return;
+      if (isResettingRef.current || curriculumRefreshLockRef.current) return;
       curriculumRefreshLockRef.current = true;
       setIsRefreshingCurriculum(true);
 
@@ -578,6 +584,58 @@ export function App() {
     },
     [preferences]
   );
+
+  const handleResetApplication = useCallback(async (): Promise<CompleteResetResult> => {
+    if (isResettingRef.current) {
+      throw new Error("A database reset is already in progress.");
+    }
+
+    isResettingRef.current = true;
+    try {
+      // Wait briefly if an automatic startup curriculum check is finishing so reset does not race or spuriously fail.
+      const waitStart = Date.now();
+      while (curriculumRefreshLockRef.current && Date.now() - waitStart < 5000) {
+        await new Promise((resolve) => window.setTimeout(resolve, 100));
+      }
+      if (curriculumRefreshLockRef.current) {
+        throw new Error(
+          "Curriculum synchronization is currently running. Please wait a moment and try resetting again."
+        );
+      }
+
+      const result = await resetDatabaseToCleanPlaceholders(db, {
+        clearLocalStorage: true,
+      });
+
+      // Re-arm XP baseline before Dexie live query pushes 0 XP so no false reversal toast fires.
+      baselineLoadedRef.current = false;
+      prevXpRef.current = 0;
+      prevLevelRef.current = 1;
+      prevRankLevelRef.current = 1;
+
+      setPreferences(result.defaultPreferences);
+      setActiveTab("overview");
+      setSyllabusSubject("all");
+      setTargetChapter(null);
+      setFocusLaunchPlan(null);
+      setQuestionLaunchContext(null);
+      setRewardToast(null);
+      setCurriculumRefreshNotice(null);
+      setMobileDrawerOpen(false);
+      setResetNotice(
+        result.preservedOfficialChaptersCount > 0
+          ? `Complete reset finished: cleared all personal records (${result.clearedUserStoreCount} user stores emptied, 0 XP) and preserved ${result.preservedOfficialChaptersCount} verified official CBSE chapters with fresh progress.`
+          : `Complete reset finished: cleared all personal records (${result.clearedUserStoreCount} user stores emptied, 0 XP) and restored ${result.restoredChaptersCount} clean starter chapters.`
+      );
+      setResetEpoch((n) => n + 1);
+      if (typeof window !== "undefined") {
+        window.scrollTo({ top: 0, behavior: "auto" });
+      }
+      return result;
+    } finally {
+      isResettingRef.current = false;
+    }
+  }, []);
 
   const handleSelectSubject = (subjId: SubjectId) => {
     setSyllabusSubject(subjId);
@@ -951,7 +1009,28 @@ export function App() {
               </div>
             </div>
           ) : (
-            <div key={activeTab} className="animate-panel-enter">
+            <div key={`${activeTab}-${resetEpoch}`} className="animate-panel-enter space-y-6">
+              {resetNotice ? (
+                <div
+                  role="status"
+                  aria-live="polite"
+                  className="p-3.5 rounded-xl border bg-sky-50 dark:bg-sky-950/35 border-sky-200 dark:border-sky-800/70 text-sky-900 dark:text-sky-200 flex items-start justify-between gap-3 text-xs"
+                >
+                  <div className="flex items-start gap-2.5">
+                    <CheckCircle2 className="w-4 h-4 mt-0.5 shrink-0" />
+                    <span>{resetNotice}</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setResetNotice(null)}
+                    aria-label="Dismiss reset confirmation"
+                    className="p-0.5 rounded text-sky-700/80 dark:text-sky-300/80 hover:text-sky-900 dark:hover:text-sky-100 shrink-0"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              ) : null}
+
               {activeTab === "overview" ? (
                 <OverviewView
                   snapshot={centralSnapshot}
@@ -992,6 +1071,7 @@ export function App() {
                     setPreferences((prev) => ({ ...prev, streakMinMinutes }))
                   }
                   onPreferencesRestored={(restored) => setPreferences(restored)}
+                  onResetApplication={handleResetApplication}
                 />
               ) : null}
 

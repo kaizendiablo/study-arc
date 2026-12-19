@@ -4,7 +4,7 @@ import type {
   ExtractedTopicNode,
   SubjectId,
 } from "../types";
-import { SUBJECT_CODE_BY_ID } from "./sourceRegistry";
+import { SUBJECT_CODE_BY_ID } from "./sourceRegistry.ts";
 
 export interface ExtractedPdfPage {
   pageNumber: number;

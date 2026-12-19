@@ -58,8 +58,10 @@ import {
   MILESTONE_XP,
   defaultPercentForStatus,
   deriveStatusFromPercent,
+  getDefaultPreferences,
   getTodayIso,
   loadPreferences,
+  resetStoredPreferences,
   savePreferences,
   toLocalIsoDate,
 } from "../utils/gamification";
@@ -91,6 +93,10 @@ import {
   createInitialCurriculumMeta,
   createInitialSourceFetchStates,
 } from "../curriculum/curriculumSyncEngine";
+import {
+  DEFAULT_MANIFEST_PATH,
+  setConfiguredManifestUrl,
+} from "../curriculum/manifestClient";
 import { createDefaultWeeklyAvailabilityProfile } from "../planner/availabilityEngine";
 import { STARTER_LOCAL_QUESTIONS } from "../questions/questionRepository";
 
@@ -2213,7 +2219,29 @@ export async function saveScheduleRecommendation(
   rec: ScheduleRecommendationRecord,
   targetDb: StudyArcDatabase = db
 ): Promise<void> {
-  await targetDb.scheduleRecommendations.put(rec);
+  const now = new Date().toISOString();
+  await targetDb.transaction(
+    "rw",
+    [targetDb.scheduleRecommendations],
+    async () => {
+      // Supersede any prior pending proposals so repeated reschedules never stack stale duplicates.
+      const priorPending = await targetDb.scheduleRecommendations
+        .where("status")
+        .equals("pending_approval")
+        .toArray();
+      const superseded = priorPending
+        .filter((p) => p.id !== rec.id)
+        .map((p) => ({
+          ...p,
+          status: "dismissed" as const,
+          updatedAt: now,
+        }));
+      if (superseded.length > 0) {
+        await targetDb.scheduleRecommendations.bulkPut(superseded);
+      }
+      await targetDb.scheduleRecommendations.put(rec);
+    }
+  );
 }
 
 export async function approveScheduleRecommendationBlocks(
@@ -2233,6 +2261,12 @@ export async function approveScheduleRecommendationBlocks(
     "rw",
     [targetDb.studyTasks, targetDb.chapters, targetDb.scheduleRecommendations],
     async () => {
+      const rec = await targetDb.scheduleRecommendations.get(params.recommendationId);
+      if (rec && rec.status !== "pending_approval") {
+        // Idempotent guard: already applied or dismissed proposal cannot be re-applied.
+        return;
+      }
+
       // ONLY delete/replace explicitly approved PENDING tasks for today or future dates.
       // Completed tasks, their XP, and historical (< todayIso) tasks are NEVER deleted.
       const replaceIds = new Set(params.replacePendingTaskIds ?? []);
@@ -2301,7 +2335,6 @@ export async function approveScheduleRecommendationBlocks(
         await targetDb.studyTasks.bulkPut(created);
       }
 
-      const rec = await targetDb.scheduleRecommendations.get(params.recommendationId);
       if (rec) {
         await targetDb.scheduleRecommendations.put({
           ...rec,
@@ -2361,95 +2394,347 @@ export async function dismissScheduleRecommendation(
   });
 }
 
-export async function resetDatabaseToCleanPlaceholders(
-  targetDb: StudyArcDatabase = db
-): Promise<void> {
-  const placeholders = buildPlaceholderChapters();
-  const missions: MissionRecord[] = [];
-  for (const ch of placeholders) {
-    missions.push(...createMissionsForChapter(ch));
-  }
-  const prefs = loadPreferences();
+export const CLEARED_USER_STORE_NAMES = [
+  "studySessions",
+  "studyTasks",
+  "revisionItems",
+  "xpTransactions",
+  "practiceLogs",
+  "academicProgressionHistory",
+  "exams",
+  "prerequisiteUnlocks",
+  "questionAttempts",
+  "assessments",
+  "assessmentResults",
+  "mistakes",
+  "scheduleRecommendations",
+  "curriculumPendingUpdates",
+  "curriculumUpdateHistory",
+  "chapterIdMappings",
+  "dailyAvailability",
+] as const;
 
-  await targetDb.transaction(
-    "rw",
-    [
-      targetDb.subjects,
-      targetDb.chapters,
-      targetDb.missions,
-      targetDb.studySessions,
-      targetDb.progress,
-      targetDb.studyTasks,
-      targetDb.revisionItems,
-      targetDb.xpTransactions,
-      targetDb.practiceLogs,
-      targetDb.studentProfile,
-      targetDb.progressionPolicy,
-      targetDb.academicProgressionHistory,
-      targetDb.exams,
-      targetDb.chapterDependencies,
-      targetDb.prerequisiteUnlocks,
-      targetDb.questions,
-      targetDb.questionAttempts,
-      targetDb.assessments,
-      targetDb.assessmentResults,
-      targetDb.mistakes,
-      targetDb.scheduleRecommendations,
-      targetDb.curriculumMeta,
-      targetDb.curriculumSources,
-      targetDb.curriculumPendingUpdates,
-      targetDb.curriculumUpdateHistory,
-      targetDb.chapterIdMappings,
-      targetDb.dailyAvailability,
-      targetDb.weeklyAvailability,
-    ],
-    async () => {
-      await Promise.all([
-        targetDb.subjects.clear(),
-        targetDb.chapters.clear(),
-        targetDb.missions.clear(),
-        targetDb.studySessions.clear(),
-        targetDb.progress.clear(),
-        targetDb.studyTasks.clear(),
-        targetDb.revisionItems.clear(),
-        targetDb.xpTransactions.clear(),
-        targetDb.practiceLogs.clear(),
-        targetDb.studentProfile.clear(),
-        targetDb.progressionPolicy.clear(),
-        targetDb.academicProgressionHistory.clear(),
-        targetDb.exams.clear(),
-        targetDb.chapterDependencies.clear(),
-        targetDb.prerequisiteUnlocks.clear(),
-        targetDb.questions.clear(),
-        targetDb.questionAttempts.clear(),
-        targetDb.assessments.clear(),
-        targetDb.assessmentResults.clear(),
-        targetDb.mistakes.clear(),
-        targetDb.scheduleRecommendations.clear(),
-        targetDb.curriculumMeta.clear(),
-        targetDb.curriculumSources.clear(),
-        targetDb.curriculumPendingUpdates.clear(),
-        targetDb.curriculumUpdateHistory.clear(),
-        targetDb.chapterIdMappings.clear(),
-        targetDb.dailyAvailability.clear(),
-        targetDb.weeklyAvailability.clear(),
-      ]);
+export const ALL_STUDY_ARC_STORE_NAMES = [
+  "subjects",
+  "chapters",
+  "missions",
+  "studySessions",
+  "progress",
+  "studyTasks",
+  "revisionItems",
+  "xpTransactions",
+  "practiceLogs",
+  "studentProfile",
+  "progressionPolicy",
+  "academicProgressionHistory",
+  "exams",
+  "chapterDependencies",
+  "prerequisiteUnlocks",
+  "questions",
+  "questionAttempts",
+  "assessments",
+  "assessmentResults",
+  "mistakes",
+  "scheduleRecommendations",
+  "curriculumMeta",
+  "curriculumSources",
+  "curriculumPendingUpdates",
+  "curriculumUpdateHistory",
+  "chapterIdMappings",
+  "dailyAvailability",
+  "weeklyAvailability",
+] as const;
 
-      await targetDb.subjects.bulkPut(SUBJECTS);
-      await targetDb.chapters.bulkPut(placeholders);
-      await targetDb.missions.bulkPut(missions);
-      await targetDb.progress.put(createEmptyProgressRecord());
-      await targetDb.studentProfile.put(
-        createDefaultStudentProfile(prefs.dailyGoalMinutes || 120)
-      );
-      await targetDb.progressionPolicy.put(createDefaultProgressionPolicy());
-      await targetDb.questions.bulkPut(STARTER_LOCAL_QUESTIONS);
-      await targetDb.curriculumMeta.put(createInitialCurriculumMeta());
-      await targetDb.curriculumSources.bulkPut(createInitialSourceFetchStates());
-      await targetDb.weeklyAvailability.put(createDefaultWeeklyAvailabilityProfile());
-    }
-  );
+export interface CompleteResetResult {
+  defaultPreferences: UserPreferences;
+  preservedOfficialChaptersCount: number;
+  restoredChaptersCount: number;
+  clearedUserStoreCount: number;
+  restoredAt: string;
 }
+
+const activeResetLocks = new WeakMap<StudyArcDatabase, Promise<CompleteResetResult>>();
+
+export async function resetDatabaseToCleanPlaceholders(
+  targetDb: StudyArcDatabase = db,
+  options?: { clearLocalStorage?: boolean }
+): Promise<CompleteResetResult> {
+  const existingReset = activeResetLocks.get(targetDb);
+  if (existingReset) {
+    return existingReset;
+  }
+
+  const runReset = async (): Promise<CompleteResetResult> => {
+    if (targetDb === db && initPromise) {
+      await initPromise.catch(() => undefined);
+    }
+
+    await targetDb.open();
+
+    const defaultPreferences = getDefaultPreferences();
+    const restoredAt = new Date().toISOString();
+    const shouldClearLocalStorage = options?.clearLocalStorage ?? targetDb === db;
+    let preservedOfficialChaptersCount = 0;
+    let restoredChaptersCount = 0;
+
+    await targetDb.transaction(
+      "rw",
+      [
+        targetDb.subjects,
+        targetDb.chapters,
+        targetDb.missions,
+        targetDb.studySessions,
+        targetDb.progress,
+        targetDb.studyTasks,
+        targetDb.revisionItems,
+        targetDb.xpTransactions,
+        targetDb.practiceLogs,
+        targetDb.studentProfile,
+        targetDb.progressionPolicy,
+        targetDb.academicProgressionHistory,
+        targetDb.exams,
+        targetDb.chapterDependencies,
+        targetDb.prerequisiteUnlocks,
+        targetDb.questions,
+        targetDb.questionAttempts,
+        targetDb.assessments,
+        targetDb.assessmentResults,
+        targetDb.mistakes,
+        targetDb.scheduleRecommendations,
+        targetDb.curriculumMeta,
+        targetDb.curriculumSources,
+        targetDb.curriculumPendingUpdates,
+        targetDb.curriculumUpdateHistory,
+        targetDb.chapterIdMappings,
+        targetDb.dailyAvailability,
+        targetDb.weeklyAvailability,
+      ],
+      async () => {
+        // Read official verified CBSE curriculum BEFORE clearing so we preserve it cleanly.
+        const [existingChapters, existingMeta, existingSources] = await Promise.all([
+          targetDb.chapters.toArray(),
+          targetDb.curriculumMeta.get("main"),
+          targetDb.curriculumSources.toArray(),
+        ]);
+
+        const officialChapters = existingChapters.filter(
+          (ch) =>
+            ch.originType === "official_cbse" &&
+            !ch.isPlaceholder &&
+            !ch.archived
+        );
+
+        const preserveOfficialCurriculum = officialChapters.length > 0;
+        preservedOfficialChaptersCount = preserveOfficialCurriculum
+          ? officialChapters.length
+          : 0;
+
+        const restoredChapters: ChapterRecord[] = preserveOfficialCurriculum
+          ? officialChapters.map((ch) => ({
+              ...ch,
+              status: "Not Started" as ChapterStatus,
+              progressPercent: 0,
+              notes: "",
+              previousTitle: undefined,
+              archived: false,
+              archivedAt: null,
+              replacedByChapterId: null,
+              updatedAt: restoredAt,
+            }))
+          : buildPlaceholderChapters().map((ch) => ({
+              ...ch,
+              updatedAt: restoredAt,
+            }));
+
+        restoredChaptersCount = restoredChapters.length;
+
+        const missions: MissionRecord[] = [];
+        for (const ch of restoredChapters) {
+          missions.push(...createMissionsForChapter(ch));
+        }
+
+        const verifiedDependencies = suggestVerifiedDependenciesForChapters(
+          restoredChapters,
+          []
+        );
+
+        const cleanStarterQuestions: QuestionRecord[] = STARTER_LOCAL_QUESTIONS.map(
+          (q) => ({
+            ...q,
+            bookmarked: false,
+          })
+        );
+
+        const restoredMeta: CurriculumMetaRecord =
+          preserveOfficialCurriculum && existingMeta
+            ? {
+                ...existingMeta,
+                id: "main",
+                lastError: null,
+                lastManifestUrl: DEFAULT_MANIFEST_PATH,
+              }
+            : createInitialCurriculumMeta();
+
+        const restoredSources: SourceFetchState[] =
+          preserveOfficialCurriculum && existingSources.length > 0
+            ? existingSources.map((src) => ({
+                ...src,
+                lastError: null,
+              }))
+            : createInitialSourceFetchStates();
+
+        const emptyProgress: ProgressRecord = {
+          ...createEmptyProgressRecord(),
+          xp: 0,
+          streakDays: 0,
+          longestStreakDays: 0,
+          lastStudyDate: null,
+          schemaVersion: 7,
+          activities: [],
+          updatedAt: restoredAt,
+        };
+
+        await Promise.all([
+          targetDb.subjects.clear(),
+          targetDb.chapters.clear(),
+          targetDb.missions.clear(),
+          targetDb.studySessions.clear(),
+          targetDb.progress.clear(),
+          targetDb.studyTasks.clear(),
+          targetDb.revisionItems.clear(),
+          targetDb.xpTransactions.clear(),
+          targetDb.practiceLogs.clear(),
+          targetDb.studentProfile.clear(),
+          targetDb.progressionPolicy.clear(),
+          targetDb.academicProgressionHistory.clear(),
+          targetDb.exams.clear(),
+          targetDb.chapterDependencies.clear(),
+          targetDb.prerequisiteUnlocks.clear(),
+          targetDb.questions.clear(),
+          targetDb.questionAttempts.clear(),
+          targetDb.assessments.clear(),
+          targetDb.assessmentResults.clear(),
+          targetDb.mistakes.clear(),
+          targetDb.scheduleRecommendations.clear(),
+          targetDb.curriculumMeta.clear(),
+          targetDb.curriculumSources.clear(),
+          targetDb.curriculumPendingUpdates.clear(),
+          targetDb.curriculumUpdateHistory.clear(),
+          targetDb.chapterIdMappings.clear(),
+          targetDb.dailyAvailability.clear(),
+          targetDb.weeklyAvailability.clear(),
+        ]);
+
+        await targetDb.subjects.bulkPut(SUBJECTS);
+        await targetDb.chapters.bulkPut(restoredChapters);
+        await targetDb.missions.bulkPut(missions);
+        await targetDb.progress.put(emptyProgress);
+        await targetDb.studentProfile.put(
+          createDefaultStudentProfile(defaultPreferences.dailyGoalMinutes)
+        );
+        await targetDb.progressionPolicy.put(createDefaultProgressionPolicy());
+        if (verifiedDependencies.length > 0) {
+          await targetDb.chapterDependencies.bulkPut(verifiedDependencies);
+        }
+        await targetDb.questions.bulkPut(cleanStarterQuestions);
+        await targetDb.curriculumMeta.put(restoredMeta);
+        await targetDb.curriculumSources.bulkPut(restoredSources);
+        await targetDb.weeklyAvailability.put(createDefaultWeeklyAvailabilityProfile());
+
+        // Atomic post-reset verification inside the same transaction.
+        // Throwing here rolls back all 28 tables so partial resets can never commit.
+        const userStoreChecks = await Promise.all(
+          CLEARED_USER_STORE_NAMES.map(async (storeName) => ({
+            storeName,
+            count: await targetDb.table(storeName).count(),
+          }))
+        );
+        const nonEmptyStores = userStoreChecks.filter((entry) => entry.count !== 0);
+        if (nonEmptyStores.length > 0) {
+          throw new Error(
+            `Reset verification failed: stores not empty (${nonEmptyStores
+              .map((s) => `${s.storeName}=${s.count}`)
+              .join(", ")}).`
+          );
+        }
+
+        const [
+          verifiedProgress,
+          completedMissionsCount,
+          dirtyChaptersCount,
+          bookmarkedQuestionsCount,
+        ] = await Promise.all([
+          targetDb.progress.get("main"),
+          targetDb.missions.filter((m) => m.completed).count(),
+          targetDb.chapters
+            .filter(
+              (c) =>
+                c.progressPercent !== 0 ||
+                c.status !== "Not Started" ||
+                (!c.isPlaceholder && c.notes.length > 0)
+            )
+            .count(),
+          targetDb.questions.filter((q) => Boolean(q.bookmarked)).count(),
+        ]);
+
+        if (
+          !verifiedProgress ||
+          verifiedProgress.xp !== 0 ||
+          verifiedProgress.streakDays !== 0 ||
+          verifiedProgress.longestStreakDays !== 0 ||
+          verifiedProgress.lastStudyDate !== null ||
+          verifiedProgress.activities.length !== 0
+        ) {
+          throw new Error(
+            "Reset verification failed: progress record was not restored to zero XP and empty history."
+          );
+        }
+
+        if (completedMissionsCount > 0) {
+          throw new Error(
+            `Reset verification failed: ${completedMissionsCount} completed missions remained.`
+          );
+        }
+        if (dirtyChaptersCount > 0) {
+          throw new Error(
+            `Reset verification failed: ${dirtyChaptersCount} chapters retained progress or notes.`
+          );
+        }
+        if (bookmarkedQuestionsCount > 0) {
+          throw new Error(
+            `Reset verification failed: ${bookmarkedQuestionsCount} bookmarked questions remained.`
+          );
+        }
+      }
+    );
+
+    // Clear localStorage strictly AFTER the IndexedDB transaction commits successfully.
+    if (shouldClearLocalStorage) {
+      resetStoredPreferences();
+      setConfiguredManifestUrl(null);
+    }
+
+    return {
+      defaultPreferences,
+      preservedOfficialChaptersCount,
+      restoredChaptersCount,
+      clearedUserStoreCount: CLEARED_USER_STORE_NAMES.length,
+      restoredAt,
+    };
+  };
+
+  const promise = runReset().finally(() => {
+    activeResetLocks.delete(targetDb);
+    if (targetDb === db) {
+      initPromise = null;
+    }
+  });
+
+  activeResetLocks.set(targetDb, promise);
+  return promise;
+}
+
+export const performCompleteApplicationReset = resetDatabaseToCleanPlaceholders;
 
 export async function exportBackupData(
   preferences: UserPreferences,

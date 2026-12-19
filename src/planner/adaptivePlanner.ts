@@ -345,18 +345,26 @@ export function generateRuleBasedSchedule(
       dayInfo.summary?.availabilityMode ??
       (dayBudget < 90 ? "low" : dayBudget <= 180 ? "normal" : "high");
     const minBlock = dayMode === "low" ? 15 : 20;
-    const maxBlocksPerDay = dayMode === "low" ? 3 : dayMode === "high" ? 6 : 4;
+    const maxStudyBlocksPerDay =
+      dayMode === "low" ? 3 : dayMode === "high" ? 6 : dayBudget >= 150 ? 5 : 4;
 
     let used = dayUsed.get(dayIso) ?? 0;
     let consecutiveStudyMins = rawBlocks
       .filter((b) => b.plannedDate === dayIso && b.taskType !== "Break")
       .reduce((s, b) => s + b.plannedMinutes, 0);
     let blocksAddedForDay = rawBlocks.filter((b) => b.plannedDate === dayIso).length;
+    let studyBlocksAddedForDay = rawBlocks.filter(
+      (b) => b.plannedDate === dayIso && b.taskType !== "Break"
+    ).length;
     let addedMockPrep = false;
 
-    while (used + minBlock <= dayBudget && blocksAddedForDay < maxBlocksPerDay && rankedRecs.length > 0) {
+    while (
+      used + minBlock <= dayBudget &&
+      studyBlocksAddedForDay < maxStudyBlocksPerDay &&
+      rankedRecs.length > 0
+    ) {
       // Insert recovery break after >= 50m focused study when budget permits
-      if (consecutiveStudyMins >= 50 && used + 10 <= dayBudget && blocksAddedForDay < maxBlocksPerDay) {
+      if (consecutiveStudyMins >= 50 && used + 10 <= dayBudget) {
         const refRec = rankedRecs[recIdx % rankedRecs.length];
         rawBlocks.push({
           tempId: `plan-brk-${dayIso}-${blocksAddedForDay}`,
@@ -418,6 +426,7 @@ export function generateRuleBasedSchedule(
         used += mockMins;
         consecutiveStudyMins += mockMins;
         blocksAddedForDay += 1;
+        studyBlocksAddedForDay += 1;
         continue;
       }
 
@@ -459,6 +468,7 @@ export function generateRuleBasedSchedule(
         used += diagMins;
         consecutiveStudyMins += diagMins;
         blocksAddedForDay += 1;
+        studyBlocksAddedForDay += 1;
         continue;
       }
 
@@ -520,6 +530,7 @@ export function generateRuleBasedSchedule(
       used += blockDuration;
       consecutiveStudyMins += blockDuration;
       blocksAddedForDay += 1;
+      studyBlocksAddedForDay += 1;
     }
     dayUsed.set(dayIso, used);
   }
@@ -590,9 +601,66 @@ export function generateRuleBasedSchedule(
         ? `Recent adherence: ${completedRecent}/${recentTasks.length} tasks (${Math.round(adherenceRatio * 100)}%).`
         : "Capacity allocated to highest-impact revision, syllabus, and exam priorities.";
 
+  const candidateTasksForReschedule = req.rescheduleMode
+    ? tasks.filter((t) => replaceCandidateSet.has(t.id))
+    : [];
+
+  // Track any existing pending tasks that are NOT covered by the rescheduled proposal
+  // (e.g., when availability decreases from 3h to 2h), so nothing is silently discarded.
+  const scheduledKeys = new Set(
+    budgeted
+      .filter((b) => b.taskType !== "Break")
+      .map((b) => `${b.plannedDate}::${b.chapterId}::${b.title.trim().toLowerCase()}`)
+  );
+  const scheduledChaptersByDate = new Set(
+    budgeted
+      .filter((b) => b.taskType !== "Break")
+      .map((b) => `${b.plannedDate}::${b.chapterId}`)
+  );
+  const totalProposedPrimaryMins = budgeted
+    .filter((b) => b.plannedDate === activeDates[0])
+    .reduce((sum, b) => sum + b.plannedMinutes, 0);
+  const retainedPrimaryMins = getDayConfirmedMinutes(retainedExistingTasks, activeDates[0]);
+  const unscheduledPendingTasks =
+    candidateTasksForReschedule.length > 0
+      ? candidateTasksForReschedule
+          .filter((t) => {
+            const exactKey = `${t.plannedDate}::${t.chapterId}::${t.title.trim().toLowerCase()}`;
+            const chKey = `${t.plannedDate}::${t.chapterId}`;
+            return !scheduledKeys.has(exactKey) && !scheduledChaptersByDate.has(chKey);
+          })
+          .map((t) => ({
+            taskId: t.id,
+            title: t.title,
+            chapterTitle: t.chapterTitle,
+            plannedDate: t.plannedDate,
+            plannedMinutes: t.plannedMinutes,
+          }))
+      : [];
+
+  const remainingUnusedPrimaryMins = Math.max(
+    0,
+    primaryBudget - (retainedPrimaryMins + totalProposedPrimaryMins)
+  );
+  const unusedCapacityNote =
+    rankedRecs.length === 0 && remainingUnusedPrimaryMins >= 15
+      ? `No additional suitable syllabus chapters or pending tasks were available to fill the remaining ${formatDurationLabel(remainingUnusedPrimaryMins)} of study time.`
+      : remainingUnusedPrimaryMins >= 30 && budgeted.length > 0
+        ? `${formatDurationLabel(remainingUnusedPrimaryMins)} remains open inside your ${formatDurationLabel(primaryBudget)} budget — no additional distinct blocks fit within today's limits.`
+        : undefined;
+
+  if (unscheduledPendingTasks.length > 0) {
+    clarificationWarnings.push(
+      `${unscheduledPendingTasks.length} existing pending task(s) could not fit in the updated ${formatDurationLabel(primaryBudget)} schedule and are listed below before approval.`
+    );
+  }
+  if (unusedCapacityNote) {
+    clarificationWarnings.push(unusedCapacityNote);
+  }
+
   const rescheduleNote =
     req.rescheduleMode && replaceCandidateTaskIds.length > 0
-      ? ` Dynamic reschedule ready: ${replaceCandidateTaskIds.length} pending task(s) can be replaced on approval (completed tasks, XP & history remain protected).`
+      ? ` Dynamic reschedule ready: ${replaceCandidateTaskIds.length} pending task(s) queued for recalculation (${formatDurationLabel(totalProposedPrimaryMins)} proposed across ${budgeted.length} block(s); completed tasks, XP & history remain protected).`
       : "";
 
   const budgetNote = primaryAvail.summary
@@ -605,7 +673,7 @@ export function generateRuleBasedSchedule(
     targetDate,
     dailyAvailableMinutes: primaryBudget,
     engineMode: "rule_based",
-    summaryReason: `Rule-based adaptive schedule built for ${snapshot.progression.currentRule.title} using ${budgetNote}, ${revisionBlock.overdueCount + revisionBlock.dueTodayCount} urgent revision(s), and real mastery gaps. ${adherenceSummary}${rescheduleNote}${req.instructions ? ` Student note: "${req.instructions.trim()}".` : ""}`,
+    summaryReason: `Rule-based adaptive schedule built for ${snapshot.progression.currentRule.title} using ${budgetNote}, ${revisionBlock.overdueCount + revisionBlock.dueTodayCount} urgent revision(s), and real mastery gaps. ${adherenceSummary}${rescheduleNote}${unusedCapacityNote ? ` ${unusedCapacityNote}` : ""}${req.instructions ? ` Student note: "${req.instructions.trim()}".` : ""}`,
     instructions: req.instructions?.trim() || undefined,
     blocks: budgeted,
     status: "pending_approval",
@@ -619,6 +687,9 @@ export function generateRuleBasedSchedule(
       req.rescheduleMode && replaceCandidateTaskIds.length > 0
         ? replaceCandidateTaskIds
         : undefined,
+    unscheduledPendingTasks:
+      unscheduledPendingTasks.length > 0 ? unscheduledPendingTasks : undefined,
+    unusedCapacityNote,
     rescheduleTrigger: req.rescheduleTrigger,
     clarificationWarnings:
       clarificationWarnings.length > 0 ? clarificationWarnings : undefined,
@@ -835,6 +906,57 @@ export async function generateAdaptiveSchedule(
       );
     }
 
+    const candidateTasksForReschedule = req.rescheduleMode
+      ? tasks.filter((t) => replaceSet.has(t.id))
+      : [];
+    const scheduledKeys = new Set(
+      safeBlocks
+        .filter((b) => b.taskType !== "Break")
+        .map((b) => `${b.plannedDate}::${b.chapterId}::${b.title.trim().toLowerCase()}`)
+    );
+    const scheduledChaptersByDate = new Set(
+      safeBlocks
+        .filter((b) => b.taskType !== "Break")
+        .map((b) => `${b.plannedDate}::${b.chapterId}`)
+    );
+    const unscheduledPendingTasks =
+      candidateTasksForReschedule.length > 0
+        ? candidateTasksForReschedule
+            .filter((t) => {
+              const exactKey = `${t.plannedDate}::${t.chapterId}::${t.title.trim().toLowerCase()}`;
+              const chKey = `${t.plannedDate}::${t.chapterId}`;
+              return !scheduledKeys.has(exactKey) && !scheduledChaptersByDate.has(chKey);
+            })
+            .map((t) => ({
+              taskId: t.id,
+              title: t.title,
+              chapterTitle: t.chapterTitle,
+              plannedDate: t.plannedDate,
+              plannedMinutes: t.plannedMinutes,
+            }))
+        : [];
+    const totalProposedPrimaryMins = safeBlocks
+      .filter((b) => b.plannedDate === safeDates[0])
+      .reduce((sum, b) => sum + b.plannedMinutes, 0);
+    const retainedPrimaryMins = getDayConfirmedMinutes(retainedTasks, safeDates[0]);
+    const remainingUnusedPrimaryMins = Math.max(
+      0,
+      budget - (retainedPrimaryMins + totalProposedPrimaryMins)
+    );
+    const unusedCapacityNote =
+      remainingUnusedPrimaryMins >= 30 && safeBlocks.length > 0
+        ? `${formatDurationLabel(remainingUnusedPrimaryMins)} remains open inside your ${formatDurationLabel(budget)} budget — no additional distinct blocks were proposed within today's limits.`
+        : undefined;
+    const clarificationWarnings = [
+      ...(primaryAvail.summary?.conflictWarnings ?? []),
+      ...(unscheduledPendingTasks.length > 0
+        ? [
+            `${unscheduledPendingTasks.length} existing pending task(s) could not fit in the updated ${formatDurationLabel(budget)} schedule and are listed below before approval.`,
+          ]
+        : []),
+      ...(unusedCapacityNote ? [unusedCapacityNote] : []),
+    ];
+
     const blockedCommitmentSummary =
       primaryAvail.record?.commitments
         .filter((c) => !c.cancelled)
@@ -852,8 +974,9 @@ export async function generateAdaptiveSchedule(
         dailyAvailableMinutes: budget,
         engineMode: "ai_assisted",
         summaryReason:
-          data.summaryReason ||
-          "AI-generated adaptive schedule grounded in your real mastery, revisions, commitments, and daily capacity.",
+          (data.summaryReason ||
+            "AI-generated adaptive schedule grounded in your real mastery, revisions, commitments, and daily capacity.") +
+          (unusedCapacityNote ? ` ${unusedCapacityNote}` : ""),
         instructions: req.instructions?.trim() || undefined,
         blocks: safeBlocks,
         status: "pending_approval",
@@ -867,11 +990,12 @@ export async function generateAdaptiveSchedule(
           req.rescheduleMode && replaceCandidateTaskIds.length > 0
             ? replaceCandidateTaskIds
             : undefined,
+        unscheduledPendingTasks:
+          unscheduledPendingTasks.length > 0 ? unscheduledPendingTasks : undefined,
+        unusedCapacityNote,
         rescheduleTrigger: req.rescheduleTrigger,
         clarificationWarnings:
-          primaryAvail.summary && primaryAvail.summary.conflictWarnings.length > 0
-            ? primaryAvail.summary.conflictWarnings
-            : undefined,
+          clarificationWarnings.length > 0 ? clarificationWarnings : undefined,
         blockedCommitmentSummary:
           blockedCommitmentSummary.length > 0 ? blockedCommitmentSummary : undefined,
         examStrategyNote,

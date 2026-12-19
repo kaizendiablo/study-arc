@@ -5,7 +5,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { GoogleGenAI } from "@google/genai";
 import type { CurriculumManifest } from "./src/types";
-import { runOfficialCbseMonitor } from "./src/curriculum/pdfExtractor";
+import { runOfficialCbseMonitor } from "./src/curriculum/pdfExtractor.ts";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);

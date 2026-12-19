@@ -526,6 +526,14 @@ export interface ScheduleRecommendationRecord {
   availabilityMode?: "low" | "normal" | "high";
   replacesPendingTasks?: boolean;
   replaceCandidateTaskIds?: string[];
+  unscheduledPendingTasks?: Array<{
+    taskId: string;
+    title: string;
+    chapterTitle: string;
+    plannedDate: string;
+    plannedMinutes: number;
+  }>;
+  unusedCapacityNote?: string;
   rescheduleTrigger?: string;
   clarificationWarnings?: string[];
   blockedCommitmentSummary?: string[];

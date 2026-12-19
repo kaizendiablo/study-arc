@@ -204,6 +204,19 @@ export function savePreferences(prefs: UserPreferences): void {
   }
 }
 
+export function resetStoredPreferences(): UserPreferences {
+  const defaults = getDefaultPreferences();
+  if (typeof localStorage === "undefined") return defaults;
+  try {
+    localStorage.removeItem(LEGACY_STORAGE_KEY);
+    localStorage.removeItem(PREFS_STORAGE_KEY);
+    localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify(defaults));
+  } catch {
+    // Ignore storage errors
+  }
+  return defaults;
+}
+
 export function deriveStatusFromPercent(percent: number): ChapterStatus {
   const clamped = Math.max(0, Math.min(100, Math.round(percent)));
   if (clamped === 0) return "Not Started";

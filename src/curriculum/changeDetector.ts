@@ -7,7 +7,7 @@ import type {
   ExtractedSubjectSyllabus,
   SubjectId,
 } from "../types";
-import { SUBJECT_CODE_BY_ID, isAuthoritativeCbseUrl } from "./sourceRegistry";
+import { SUBJECT_CODE_BY_ID, isAuthoritativeCbseUrl } from "./sourceRegistry.ts";
 
 function normalizeTokenSet(str: string): Set<string> {
   return new Set(

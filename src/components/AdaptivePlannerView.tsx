@@ -100,9 +100,11 @@ export const AdaptivePlannerView: React.FC<AdaptivePlannerViewProps> = ({
   );
   const [instructions, setInstructions] = useState("");
   const [isGenerating, setIsGenerating] = useState(false);
+  const [isApplying, setIsApplying] = useState(false);
   const [statusBanner, setStatusBanner] = useState<string | null>(null);
   const [approveReplacePending, setApproveReplacePending] = useState(false);
   const lastSignalKeyRef = useRef<number | null>(null);
+  const previewContainerRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     setAvailableMinutes(availSummary.effectiveStudyBudgetMinutes);
@@ -123,8 +125,8 @@ export const AdaptivePlannerView: React.FC<AdaptivePlannerViewProps> = ({
   const activeProposal = pendingRec;
 
   useEffect(() => {
-    setApproveReplacePending(false);
-  }, [activeProposal?.id]);
+    setApproveReplacePending(Boolean(activeProposal?.replacesPendingTasks));
+  }, [activeProposal?.id, activeProposal?.replacesPendingTasks]);
 
   const conflictCount = useMemo(() => {
     if (!activeProposal) return 0;
@@ -154,6 +156,13 @@ export const AdaptivePlannerView: React.FC<AdaptivePlannerViewProps> = ({
     try {
       const targetAvail = opts?.overrideAvailability ?? effectiveAvailability;
       const targetBudget = calculateAvailableStudyWindow(targetAvail).effectiveStudyBudgetMinutes;
+      const effectiveDailyCap = opts?.overrideAvailability
+        ? targetBudget
+        : Math.min(availableMinutes, targetBudget);
+
+      if (opts?.overrideAvailability) {
+        setAvailableMinutes(targetBudget);
+      }
 
       const { recommendation, aiError } = await generateAdaptiveSchedule({
         snapshot,
@@ -163,7 +172,7 @@ export const AdaptivePlannerView: React.FC<AdaptivePlannerViewProps> = ({
         exams,
         scope,
         targetDate,
-        dailyAvailableMinutes: Math.min(availableMinutes, targetBudget),
+        dailyAvailableMinutes: effectiveDailyCap,
         instructions,
         availability: targetAvail,
         weeklyProfile,
@@ -175,22 +184,34 @@ export const AdaptivePlannerView: React.FC<AdaptivePlannerViewProps> = ({
       await saveScheduleRecommendation(recommendation);
       setSelectedTempIds(new Set(recommendation.blocks.map((b) => b.tempId)));
       setEditedMinutes({});
-      setApproveReplacePending(false);
+      setApproveReplacePending(Boolean(recommendation.replacesPendingTasks));
 
       if (recommendation.blocks.length === 0) {
         setStatusBanner(
           recommendation.dailyAvailableMinutes < 15
             ? "Usable study time after fixed commitments & buffers is under 15m. Adjust commitments or declare more free time."
-            : "Your confirmed schedule already uses this day's usable study budget. Use Reschedule Pending to recalculate or switch to Weekly Plan."
+            : opts?.rescheduleMode
+              ? recommendation.unusedCapacityNote ||
+                `Recalculated pending schedule for ${formatDurationLabel(recommendation.dailyAvailableMinutes)}, but no suitable study blocks were available to schedule.`
+              : "Your confirmed schedule already uses this day's usable study budget. Use Reschedule Pending to recalculate or switch to Weekly Plan."
         );
       } else if (recommendation.engineMode === "ai_assisted") {
         setStatusBanner(
-          `AI Adaptive Planner proposed ${recommendation.blocks.length} block(s) (${scope}, ${recommendation.availabilityMode ?? "normal"} mode). Review and approve below.`
+          `${opts?.rescheduleMode ? "Recalculated pending schedule" : "AI Adaptive Planner proposed"} ${recommendation.blocks.length} block(s) (${scope}, ${formatDurationLabel(recommendation.dailyAvailableMinutes)} budget, ${recommendation.availabilityMode ?? "normal"} mode). Review and approve below.`
         );
       } else {
         setStatusBanner(
-          `Rule-Based Adaptive Planner proposed ${recommendation.blocks.length} block(s) offline (${recommendation.availabilityMode ?? "normal"} mode)${aiError ? ` — ${aiError}` : ""}. Review and approve below.`
+          `${opts?.rescheduleMode ? "Recalculated pending schedule offline" : "Rule-Based Adaptive Planner proposed"} ${recommendation.blocks.length} block(s) (${scope}, ${formatDurationLabel(recommendation.dailyAvailableMinutes)} budget, ${recommendation.availabilityMode ?? "normal"} mode)${aiError ? ` — ${aiError}` : ""}. Review and approve below.`
         );
+      }
+
+      if (opts?.overrideAvailability || opts?.rescheduleMode) {
+        window.setTimeout(() => {
+          previewContainerRef.current?.scrollIntoView({
+            behavior: "smooth",
+            block: "nearest",
+          });
+        }, 50);
       }
     } finally {
       setIsGenerating(false);
@@ -226,7 +247,7 @@ export const AdaptivePlannerView: React.FC<AdaptivePlannerViewProps> = ({
   };
 
   const handleApproveSelected = async () => {
-    if (!activeProposal) return;
+    if (!activeProposal || isApplying) return;
     const accepted = activeProposal.blocks
       .filter((b) => isBlockSelected(b))
       .map((b) => ({
@@ -246,22 +267,27 @@ export const AdaptivePlannerView: React.FC<AdaptivePlannerViewProps> = ({
         ? activeProposal.replaceCandidateTaskIds
         : undefined;
 
-    const created = await approveScheduleRecommendationBlocks({
-      recommendationId: activeProposal.id,
-      acceptedBlocks: accepted,
-      source:
-        activeProposal.engineMode === "ai_assisted"
-          ? "ai_planner"
-          : "rule_planner",
-      replacePendingTaskIds: replaceIds,
-    });
-    setSelectedTempIds(new Set());
-    setApproveReplacePending(false);
-    setStatusBanner(
-      replaceIds && replaceIds.length > 0
-        ? `Replaced ${replaceIds.length} approved pending task(s) and added ${created.length} new block(s). All completed tasks, XP & history were preserved.`
-        : `Added ${created.length} approved study block(s) to your Planner without modifying existing tasks.`
-    );
+    setIsApplying(true);
+    try {
+      const created = await approveScheduleRecommendationBlocks({
+        recommendationId: activeProposal.id,
+        acceptedBlocks: accepted,
+        source:
+          activeProposal.engineMode === "ai_assisted"
+            ? "ai_planner"
+            : "rule_planner",
+        replacePendingTaskIds: replaceIds,
+      });
+      setSelectedTempIds(new Set());
+      setApproveReplacePending(false);
+      setStatusBanner(
+        replaceIds && replaceIds.length > 0
+          ? `Replaced ${replaceIds.length} approved pending task(s) and applied ${created.length} rescheduled block(s). All completed tasks, XP & history were preserved.`
+          : `Added ${created.length} approved study block(s) to your Planner without modifying existing tasks.`
+      );
+    } finally {
+      setIsApplying(false);
+    }
   };
 
   const handleCreateExam = async (e: React.FormEvent) => {
@@ -277,7 +303,7 @@ export const AdaptivePlannerView: React.FC<AdaptivePlannerViewProps> = ({
   };
 
   return (
-    <div className="space-y-6">
+    <div ref={previewContainerRef} className="space-y-6">
       {/* Adaptive Plan Generator */}
       <section className="bg-white/95 dark:bg-[#0D1426]/90 backdrop-blur-md border border-slate-200/90 dark:border-slate-800/90 rounded-2xl p-5 sm:p-6 space-y-4">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
@@ -514,27 +540,30 @@ export const AdaptivePlannerView: React.FC<AdaptivePlannerViewProps> = ({
               <div className="flex items-center gap-2 shrink-0">
                 <button
                   type="button"
+                  disabled={isGenerating || isApplying}
                   onClick={() => void handleGenerate({ rescheduleMode: Boolean(activeProposal.replacesPendingTasks) })}
-                  className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+                  className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50"
                 >
                   <Cpu className="w-3.5 h-3.5" />
                   <span>Regenerate</span>
                 </button>
                 <button
                   type="button"
-                  onClick={() => dismissScheduleRecommendation(activeProposal.id)}
-                  className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+                  disabled={isApplying}
+                  onClick={() => void dismissScheduleRecommendation(activeProposal.id)}
+                  className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50"
                 >
                   <X className="w-3.5 h-3.5" />
                   <span>Dismiss</span>
                 </button>
                 <button
                   type="button"
+                  disabled={isApplying}
                   onClick={() => void handleApproveSelected()}
-                  className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium rounded-lg bg-sky-600 hover:bg-sky-500 text-white"
+                  className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium rounded-lg bg-sky-600 hover:bg-sky-500 disabled:opacity-50 text-white"
                 >
                   <CheckCircle2 className="w-3.5 h-3.5" />
-                  <span>Approve & Apply</span>
+                  <span>{isApplying ? "Applying..." : "Approve & Apply"}</span>
                 </button>
               </div>
             </div>
@@ -553,9 +582,28 @@ export const AdaptivePlannerView: React.FC<AdaptivePlannerViewProps> = ({
                   <span className="font-semibold">
                     Replace {activeProposal.replaceCandidateTaskIds.length} existing pending task(s) only
                   </span>{" "}
-                  (preserves all completed tasks, earned XP, and historical overdue tasks). Leave unchecked to add these blocks alongside existing tasks.
+                  (preserves all completed tasks, earned XP, and historical overdue tasks). Leave unchecked to keep old pending tasks alongside these blocks.
                 </span>
               </label>
+            ) : null}
+
+            {activeProposal.unscheduledPendingTasks &&
+            activeProposal.unscheduledPendingTasks.length > 0 ? (
+              <div className="p-3 rounded-xl bg-rose-500/8 border border-rose-500/30 text-xs text-rose-900 dark:text-rose-200 space-y-1.5">
+                <div className="font-semibold">
+                  Could not fit inside updated budget ({activeProposal.unscheduledPendingTasks.length} pending task(s)):
+                </div>
+                <ul className="list-disc pl-4 space-y-0.5 text-[11px]">
+                  {activeProposal.unscheduledPendingTasks.map((ut) => (
+                    <li key={ut.taskId}>
+                      <span className="font-medium">{ut.title}</span> ({ut.plannedMinutes}m · {ut.plannedDate})
+                    </li>
+                  ))}
+                </ul>
+                <p className="text-[11px] opacity-85">
+                  These pending tasks will not be silently discarded unless you approve replacing them above.
+                </p>
+              </div>
             ) : null}
 
             <div className="space-y-2.5">
