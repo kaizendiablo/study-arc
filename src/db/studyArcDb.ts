@@ -22,6 +22,7 @@ import type {
   CurriculumManifest,
   CurriculumMetaRecord,
   CurriculumUpdateHistoryRecord,
+  DailyAvailabilityRecord,
   DependencyStrength,
   ExamEventRecord,
   FocusMode,
@@ -47,6 +48,7 @@ import type {
   SubjectRecord,
   TaskPriority,
   UserPreferences,
+  WeeklyAvailabilityProfileRecord,
   XpSourceType,
   XpTransactionRecord,
 } from "../types";
@@ -89,6 +91,7 @@ import {
   createInitialCurriculumMeta,
   createInitialSourceFetchStates,
 } from "../curriculum/curriculumSyncEngine";
+import { createDefaultWeeklyAvailabilityProfile } from "../planner/availabilityEngine";
 import { STARTER_LOCAL_QUESTIONS } from "../questions/questionRepository";
 
 export const UNAVAILABLE_CHAPTER_ID = "unavailable";
@@ -165,6 +168,9 @@ export class StudyArcDatabase extends Dexie {
   curriculumPendingUpdates!: Table<CurriculumChangeItem, string>;
   curriculumUpdateHistory!: Table<CurriculumUpdateHistoryRecord, string>;
   chapterIdMappings!: Table<ChapterIdMappingRecord, string>;
+  // P5 Amendment Personal Availability & Commitment Manager tables
+  dailyAvailability!: Table<DailyAvailabilityRecord, string>;
+  weeklyAvailability!: Table<WeeklyAvailabilityProfileRecord, string>;
 
   constructor(dbName = "study_arc_db") {
     super(dbName);
@@ -405,6 +411,50 @@ export class StudyArcDatabase extends Dexie {
             p.schemaVersion = 6;
           });
       });
+
+    this.version(7)
+      .stores({
+        subjects: "&id, code, academicYear, order",
+        chapters: "&id, subjectId, status, academicYear, order, canonicalKey, archived",
+        missions: "&id, chapterId, subjectId, key, completed",
+        studySessions: "&id, subjectId, chapterId, completedAt",
+        progress: "&id",
+        studyTasks: "&id, subjectId, chapterId, plannedDate, status, priority",
+        revisionItems: "&id, subjectId, chapterId, nextDueDate, status",
+        xpTransactions: "&id, &sourceKey, sourceType, createdAt",
+        practiceLogs: "&id, subjectId, chapterId, recordedAt",
+        studentProfile: "&id",
+        progressionPolicy: "&id",
+        academicProgressionHistory: "&id, toLevel, achievedAt",
+        exams: "&id, subjectId, examDate, createdAt",
+        chapterDependencies: "&id, chapterId, prerequisiteChapterId, verified, updatedAt",
+        prerequisiteUnlocks: "&id, chapterId, prerequisiteChapterId, method, unlockedAt",
+        questions: "&id, subjectId, chapterId, topic, category, difficulty, sourceType, bookmarked, createdAt",
+        questionAttempts: "&id, questionId, subjectId, chapterId, assessmentId, isCorrect, attemptedAt",
+        assessments: "&id, mode, subjectId, chapterId, targetLevel, prerequisiteChapterId, createdAt",
+        assessmentResults: "&id, assessmentId, mode, subjectId, chapterId, targetLevel, passed, completedAt",
+        mistakes: "&id, subjectId, chapterId, questionId, category, corrected, createdAt",
+        scheduleRecommendations: "&id, status, createdAt",
+        curriculumMeta: "&id",
+        curriculumSources: "&sourceId, subjectId, status",
+        curriculumPendingUpdates: "&id, subjectId, category, status, detectedAt",
+        curriculumUpdateHistory: "&id, manifestVersion, changeId, subjectId, status, recordedAt",
+        chapterIdMappings: "&id, subjectId, oldChapterId, newChapterId, canonicalKey, mappedAt",
+        dailyAvailability: "&date, dayType, isOverride, updatedAt",
+        weeklyAvailability: "&id",
+      })
+      .upgrade(async (tx) => {
+        const weeklyTable = tx.table<WeeklyAvailabilityProfileRecord>("weeklyAvailability");
+        if (!(await weeklyTable.get("main"))) {
+          await weeklyTable.put(createDefaultWeeklyAvailabilityProfile());
+        }
+        await tx
+          .table<ProgressRecord>("progress")
+          .toCollection()
+          .modify((p) => {
+            p.schemaVersion = 7;
+          });
+      });
   }
 }
 
@@ -554,7 +604,7 @@ function createEmptyProgressRecord(): ProgressRecord {
     streakDays: 0,
     longestStreakDays: 0,
     lastStudyDate: null,
-    schemaVersion: 6,
+    schemaVersion: 7,
     activities: [],
     updatedAt: new Date().toISOString(),
   };
@@ -676,7 +726,7 @@ export function initializeStudyDatabase(targetDb: StudyArcDatabase = db): Promis
     const existingSubjects = await targetDb.subjects.count();
     if (existingSubjects > 0) {
       // Ensure main progress & Phase 4 defaults exist even if interrupted previously
-      const [prog, existingProfile, existingPolicy, questionCount, currMeta, currSourcesCount] =
+      const [prog, existingProfile, existingPolicy, questionCount, currMeta, currSourcesCount, weeklyAvail] =
         await Promise.all([
           targetDb.progress.get("main"),
           targetDb.studentProfile.get("main"),
@@ -684,13 +734,14 @@ export function initializeStudyDatabase(targetDb: StudyArcDatabase = db): Promis
           targetDb.questions.count(),
           targetDb.curriculumMeta.get("main"),
           targetDb.curriculumSources.count(),
+          targetDb.weeklyAvailability.get("main"),
         ]);
       if (!prog) {
         await targetDb.progress.put(createEmptyProgressRecord());
-      } else if ((prog.schemaVersion ?? 0) < 6) {
+      } else if ((prog.schemaVersion ?? 0) < 7) {
         await targetDb.progress.put({
           ...prog,
-          schemaVersion: 6,
+          schemaVersion: 7,
           longestStreakDays: prog.longestStreakDays ?? prog.streakDays ?? 0,
           updatedAt: new Date().toISOString(),
         });
@@ -712,6 +763,9 @@ export function initializeStudyDatabase(targetDb: StudyArcDatabase = db): Promis
       }
       if (currSourcesCount === 0) {
         await targetDb.curriculumSources.bulkPut(createInitialSourceFetchStates());
+      }
+      if (!weeklyAvail) {
+        await targetDb.weeklyAvailability.put(createDefaultWeeklyAvailabilityProfile());
       }
 
       await reconcileStudySessionsInDb(targetDb);
@@ -782,7 +836,7 @@ export function initializeStudyDatabase(targetDb: StudyArcDatabase = db): Promis
           streakDays: Math.max(0, Number(legacyData.streakDays) || 0),
           longestStreakDays: Math.max(0, Number(legacyData.streakDays) || 0),
           lastStudyDate: legacyData.lastStudyDate ?? null,
-          schemaVersion: 6,
+          schemaVersion: 7,
           activities: Array.isArray(legacyData.activities) ? legacyData.activities.slice(0, 40) : [],
           updatedAt: new Date().toISOString(),
         }
@@ -810,6 +864,7 @@ export function initializeStudyDatabase(targetDb: StudyArcDatabase = db): Promis
         targetDb.questions,
         targetDb.curriculumMeta,
         targetDb.curriculumSources,
+        targetDb.weeklyAvailability,
       ],
       async () => {
         await targetDb.subjects.bulkPut(SUBJECTS);
@@ -837,6 +892,7 @@ export function initializeStudyDatabase(targetDb: StudyArcDatabase = db): Promis
         await targetDb.questions.bulkPut(STARTER_LOCAL_QUESTIONS);
         await targetDb.curriculumMeta.put(createInitialCurriculumMeta());
         await targetDb.curriculumSources.bulkPut(createInitialSourceFetchStates());
+        await targetDb.weeklyAvailability.put(createDefaultWeeklyAvailabilityProfile());
       }
     );
   };
@@ -2165,21 +2221,43 @@ export async function approveScheduleRecommendationBlocks(
     recommendationId: string;
     acceptedBlocks: ProposedScheduleBlock[];
     source: "ai_planner" | "rule_planner";
+    replacePendingTaskIds?: string[];
   },
   targetDb: StudyArcDatabase = db
 ): Promise<StudyTaskRecord[]> {
   const created: StudyTaskRecord[] = [];
   const now = new Date().toISOString();
+  const todayIso = getTodayIso();
 
   await targetDb.transaction(
     "rw",
     [targetDb.studyTasks, targetDb.chapters, targetDb.scheduleRecommendations],
     async () => {
+      // ONLY delete/replace explicitly approved PENDING tasks for today or future dates.
+      // Completed tasks, their XP, and historical (< todayIso) tasks are NEVER deleted.
+      const replaceIds = new Set(params.replacePendingTaskIds ?? []);
+      if (replaceIds.size > 0) {
+        const candidates = await targetDb.studyTasks.bulkGet(Array.from(replaceIds));
+        const safePendingIdsToReplace = candidates
+          .filter(
+            (t): t is StudyTaskRecord =>
+              Boolean(t) &&
+              t!.status === "pending" &&
+              t!.plannedDate >= todayIso
+          )
+          .map((t) => t.id);
+        if (safePendingIdsToReplace.length > 0) {
+          await targetDb.studyTasks.bulkDelete(safePendingIdsToReplace);
+        }
+      }
+
       const existingTasks = await targetDb.studyTasks.toArray();
       const existingKeys = new Set(
-        existingTasks.map(
-          (t) => `${t.plannedDate}::${t.chapterId}::${t.title.trim().toLowerCase()}`
-        )
+        existingTasks
+          .filter((t) => t.status === "pending")
+          .map(
+            (t) => `${t.plannedDate}::${t.chapterId}::${t.title.trim().toLowerCase()}`
+          )
       );
 
       for (const blk of params.acceptedBlocks) {
@@ -2211,6 +2289,8 @@ export async function approveScheduleRecommendationBlocks(
           status: "pending",
           notes: `${blk.reason} Target: ${blk.completionCriteria}`,
           completedAt: null,
+          scheduledStartTime: blk.startTime,
+          scheduledEndTime: blk.endTime,
           createdAt: now,
           updatedAt: now,
         };
@@ -2233,6 +2313,42 @@ export async function approveScheduleRecommendationBlocks(
   );
 
   return created;
+}
+
+// ============================================================
+// P5 AMENDMENT — AVAILABILITY & COMMITMENT REPOSITORY OPS
+// ============================================================
+
+export async function saveDailyAvailability(
+  record: DailyAvailabilityRecord,
+  targetDb: StudyArcDatabase = db
+): Promise<DailyAvailabilityRecord> {
+  const saved: DailyAvailabilityRecord = {
+    ...record,
+    updatedAt: new Date().toISOString(),
+  };
+  await targetDb.dailyAvailability.put(saved);
+  return saved;
+}
+
+export async function deleteDailyAvailabilityOverride(
+  dateIso: string,
+  targetDb: StudyArcDatabase = db
+): Promise<void> {
+  await targetDb.dailyAvailability.delete(dateIso);
+}
+
+export async function saveWeeklyAvailabilityProfile(
+  profile: WeeklyAvailabilityProfileRecord,
+  targetDb: StudyArcDatabase = db
+): Promise<WeeklyAvailabilityProfileRecord> {
+  const saved: WeeklyAvailabilityProfileRecord = {
+    ...profile,
+    id: "main",
+    updatedAt: new Date().toISOString(),
+  };
+  await targetDb.weeklyAvailability.put(saved);
+  return saved;
 }
 
 export async function dismissScheduleRecommendation(
@@ -2284,6 +2400,8 @@ export async function resetDatabaseToCleanPlaceholders(
       targetDb.curriculumPendingUpdates,
       targetDb.curriculumUpdateHistory,
       targetDb.chapterIdMappings,
+      targetDb.dailyAvailability,
+      targetDb.weeklyAvailability,
     ],
     async () => {
       await Promise.all([
@@ -2313,6 +2431,8 @@ export async function resetDatabaseToCleanPlaceholders(
         targetDb.curriculumPendingUpdates.clear(),
         targetDb.curriculumUpdateHistory.clear(),
         targetDb.chapterIdMappings.clear(),
+        targetDb.dailyAvailability.clear(),
+        targetDb.weeklyAvailability.clear(),
       ]);
 
       await targetDb.subjects.bulkPut(SUBJECTS);
@@ -2326,6 +2446,7 @@ export async function resetDatabaseToCleanPlaceholders(
       await targetDb.questions.bulkPut(STARTER_LOCAL_QUESTIONS);
       await targetDb.curriculumMeta.put(createInitialCurriculumMeta());
       await targetDb.curriculumSources.bulkPut(createInitialSourceFetchStates());
+      await targetDb.weeklyAvailability.put(createDefaultWeeklyAvailabilityProfile());
     }
   );
 }
@@ -2361,6 +2482,8 @@ export async function exportBackupData(
     curriculumPendingUpdates,
     curriculumUpdateHistory,
     chapterIdMappings,
+    dailyAvailability,
+    weeklyAvailability,
   ] = await Promise.all([
     targetDb.subjects.orderBy("order").toArray(),
     targetDb.chapters.toArray(),
@@ -2388,13 +2511,15 @@ export async function exportBackupData(
     targetDb.curriculumPendingUpdates.toArray(),
     targetDb.curriculumUpdateHistory.toArray(),
     targetDb.chapterIdMappings.toArray(),
+    targetDb.dailyAvailability.toArray(),
+    targetDb.weeklyAvailability.get("main"),
   ]);
 
   const reconciledSessions = reconcileStudySessions(chapters, studySessions);
 
   return {
     schema: "study-arc-backup",
-    version: 6,
+    version: 7,
     academicYear: curriculumMeta?.academicYear || ACADEMIC_YEAR,
     exportedAt: new Date().toISOString(),
     preferences,
@@ -2425,6 +2550,8 @@ export async function exportBackupData(
       curriculumPendingUpdates,
       curriculumUpdateHistory,
       chapterIdMappings,
+      dailyAvailability,
+      weeklyAvailability: weeklyAvailability ?? null,
     },
   };
 }
@@ -2442,7 +2569,7 @@ export function validateBackupPayload(
       error: "Invalid backup schema. Expected 'study-arc-backup'.",
     };
   }
-  if (typeof obj.version !== "number" || obj.version < 1 || obj.version > 6) {
+  if (typeof obj.version !== "number" || obj.version < 1 || obj.version > 7) {
     return {
       valid: false,
       error: "Unsupported backup version.",
@@ -2658,6 +2785,7 @@ export function validateBackupPayload(
     "curriculumPendingUpdates",
     "curriculumUpdateHistory",
     "chapterIdMappings",
+    "dailyAvailability",
   ] as const;
   for (const field of optionalArrayFields) {
     if (data[field] !== undefined && !Array.isArray(data[field])) {
@@ -2733,7 +2861,7 @@ export async function importBackupData(
   const normalizedProgress: ProgressRecord = {
     ...backup.data.progress,
     id: "main",
-    schemaVersion: 6,
+    schemaVersion: 7,
     streakDays:
       reconciledSessions.length > 0
         ? streakComputed.currentStreak
@@ -2821,6 +2949,8 @@ export async function importBackupData(
       targetDb.curriculumPendingUpdates,
       targetDb.curriculumUpdateHistory,
       targetDb.chapterIdMappings,
+      targetDb.dailyAvailability,
+      targetDb.weeklyAvailability,
     ],
     async () => {
       await Promise.all([
@@ -2850,6 +2980,8 @@ export async function importBackupData(
         targetDb.curriculumPendingUpdates.clear(),
         targetDb.curriculumUpdateHistory.clear(),
         targetDb.chapterIdMappings.clear(),
+        targetDb.dailyAvailability.clear(),
+        targetDb.weeklyAvailability.clear(),
       ]);
 
       await targetDb.subjects.bulkPut(normalizedSubjects);
@@ -2931,6 +3063,12 @@ export async function importBackupData(
       if ((backup.data.chapterIdMappings?.length ?? 0) > 0) {
         await targetDb.chapterIdMappings.bulkPut(backup.data.chapterIdMappings!);
       }
+      if ((backup.data.dailyAvailability?.length ?? 0) > 0) {
+        await targetDb.dailyAvailability.bulkPut(backup.data.dailyAvailability!);
+      }
+      await targetDb.weeklyAvailability.put(
+        backup.data.weeklyAvailability ?? createDefaultWeeklyAvailabilityProfile()
+      );
     }
   );
 

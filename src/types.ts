@@ -141,6 +141,8 @@ export interface StudyTaskRecord {
   xpToggleCount?: number;
   curriculumReviewFlag?: boolean;
   curriculumReviewReason?: string;
+  scheduledStartTime?: string; // HH:MM (24h)
+  scheduledEndTime?: string; // HH:MM (24h)
   createdAt: string;
   updatedAt: string;
 }
@@ -498,6 +500,11 @@ export interface ProposedScheduleBlock {
   difficulty?: QuestionDifficulty;
   reason: string;
   completionCriteria: string;
+  startTime?: string; // HH:MM
+  endTime?: string; // HH:MM
+  replacesTaskId?: string;
+  isEssentialRevision?: boolean;
+  isMockPrep?: boolean;
   accepted?: boolean;
   rejected?: boolean;
 }
@@ -512,6 +519,17 @@ export interface ScheduleRecommendationRecord {
   instructions?: string;
   blocks: ProposedScheduleBlock[];
   status: "pending_approval" | "applied" | "dismissed";
+  availabilityDate?: string;
+  declaredStudyMinutes?: number;
+  effectiveFreeMinutes?: number;
+  bufferMinutes?: number;
+  availabilityMode?: "low" | "normal" | "high";
+  replacesPendingTasks?: boolean;
+  replaceCandidateTaskIds?: string[];
+  rescheduleTrigger?: string;
+  clarificationWarnings?: string[];
+  blockedCommitmentSummary?: string[];
+  examStrategyNote?: string;
   createdAt: string;
   updatedAt: string;
 }
@@ -747,6 +765,95 @@ export interface CurriculumUpdateHistoryRecord {
   recordedAt: string;
 }
 
+// ============================================================
+// P5 AMENDMENT — PERSONAL AVAILABILITY & COMMITMENT MANAGER
+// ============================================================
+
+export type CommitmentCategory =
+  | "school"
+  | "coaching"
+  | "shop"
+  | "family"
+  | "personal_project"
+  | "travel"
+  | "sleep_rest"
+  | "other";
+
+export type CommitmentFlexibility = "fixed" | "flexible";
+
+export type DayScheduleType =
+  | "school_day"
+  | "coaching_day"
+  | "holiday"
+  | "weekend"
+  | "custom";
+
+export interface CommitmentItem {
+  id: string;
+  label: string;
+  category: CommitmentCategory;
+  flexibility: CommitmentFlexibility;
+  startTime?: string | null; // HH:MM (24h)
+  endTime?: string | null; // HH:MM (24h)
+  durationMinutes?: number | null;
+  ambiguous?: boolean;
+  ambiguityReason?: string;
+  cancelled?: boolean;
+  source: "natural_language" | "manual" | "recurring" | "override";
+}
+
+export interface ClarificationPrompt {
+  id: string;
+  commitmentId?: string;
+  field: "startTime" | "endTime" | "durationMinutes" | "studyBudget" | "general";
+  question: string;
+  resolved?: boolean;
+}
+
+export interface DailyAvailabilityRecord {
+  date: string; // YYYY-MM-DD (Primary Key)
+  dayType: DayScheduleType;
+  totalFreeMinutes: number | null;
+  declaredStudyMinutes: number;
+  sleepMinutes: number;
+  bufferMinutes: number;
+  wakeTime: string; // HH:MM (24h)
+  sleepTime: string; // HH:MM (24h)
+  isOverride: boolean;
+  rawPrompt?: string;
+  unexpectedChangeNote?: string;
+  commitments: CommitmentItem[];
+  clarifications: ClarificationPrompt[];
+  updatedAt: string;
+}
+
+export interface WeeklyDayTemplate {
+  dayOfWeek: 0 | 1 | 2 | 3 | 4 | 5 | 6; // 0 = Sun, 6 = Sat
+  label: string;
+  dayType: Exclude<DayScheduleType, "custom">;
+  defaultFreeMinutes: number;
+  defaultStudyMinutes: number;
+  sleepMinutes: number;
+  bufferMinutes: number;
+  wakeTime: string;
+  sleepTime: string;
+  commitments: CommitmentItem[];
+}
+
+export interface WeeklyAvailabilityProfileRecord {
+  id: "main";
+  days: WeeklyDayTemplate[];
+  updatedAt: string;
+}
+
+export interface TimeWindowMinutes {
+  startMin: number;
+  endMin: number;
+  startTime: string;
+  endTime: string;
+  durationMinutes: number;
+}
+
 export interface StudyArcBackup {
   schema: "study-arc-backup";
   version: number;
@@ -782,5 +889,8 @@ export interface StudyArcBackup {
     curriculumPendingUpdates?: CurriculumChangeItem[];
     curriculumUpdateHistory?: CurriculumUpdateHistoryRecord[];
     chapterIdMappings?: ChapterIdMappingRecord[];
+    // P5 Amendment Availability stores (optional for v1–v6 compatibility)
+    dailyAvailability?: DailyAvailabilityRecord[];
+    weeklyAvailability?: WeeklyAvailabilityProfileRecord | null;
   };
 }

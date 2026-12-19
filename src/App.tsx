@@ -50,6 +50,7 @@ import {
   createDefaultProgressionPolicy,
   createDefaultStudentProfile,
 } from "./academic/academicProgression";
+import { createDefaultWeeklyAvailabilityProfile } from "./planner/availabilityEngine";
 import {
   getOverallReadinessFromChapters,
   getRankForXp,
@@ -83,7 +84,7 @@ const EMPTY_PROGRESS: ProgressRecord = {
   streakDays: 0,
   longestStreakDays: 0,
   lastStudyDate: null,
-  schemaVersion: 6,
+  schemaVersion: 7,
   activities: [],
   updatedAt: "",
 };
@@ -92,6 +93,7 @@ const DEFAULT_PROFILE_FALLBACK = createDefaultStudentProfile(120);
 const DEFAULT_POLICY_FALLBACK = createDefaultProgressionPolicy();
 const DEFAULT_CURRICULUM_META = createInitialCurriculumMeta();
 const DEFAULT_CURRICULUM_SOURCES = createInitialSourceFetchStates();
+const DEFAULT_WEEKLY_AVAILABILITY = createDefaultWeeklyAvailabilityProfile();
 
 export function App() {
   const [preferences, setPreferences] = useState<UserPreferences>(() =>
@@ -297,6 +299,16 @@ export function App() {
       [],
       []
     ) ?? [];
+
+  // P5 Amendment Personal Availability live queries (using .toArray() / .get())
+  const dailyAvailability =
+    useLiveQuery(() => db.dailyAvailability.toArray(), [], []) ?? [];
+  const weeklyAvailability =
+    useLiveQuery(
+      () => db.weeklyAvailability.get("main"),
+      [],
+      DEFAULT_WEEKLY_AVAILABILITY
+    ) ?? DEFAULT_WEEKLY_AVAILABILITY;
 
   const runManifestCheckAndSync = useCallback(
     async (options?: { attemptLiveServer?: boolean; force?: boolean; silent?: boolean }) => {
@@ -993,6 +1005,8 @@ export function App() {
                   mistakes={mistakes}
                   exams={exams}
                   recommendations={scheduleRecommendations}
+                  dailyAvailabilityRecords={dailyAvailability}
+                  weeklyProfile={weeklyAvailability}
                   onStartFocusFromTask={handleStartFocusFromTask}
                   onPracticeChapter={handlePracticeChapter}
                   onOpenRevisionsTab={() => setActiveTab("revisions")}

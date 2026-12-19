@@ -13,6 +13,7 @@ import {
 import { getSubjectById } from "../data/curriculum";
 import type {
   ChapterRecord,
+  DailyAvailabilityRecord,
   ExamEventRecord,
   MistakeRecord,
   RevisionItemRecord,
@@ -21,6 +22,7 @@ import type {
   SubjectId,
   SubjectRecord,
   TaskPriority,
+  WeeklyAvailabilityProfileRecord,
 } from "../types";
 import type { CentralAcademicSnapshot } from "../academic/academicEngine";
 import {
@@ -31,11 +33,16 @@ import {
   toggleStudyTaskComplete,
   updateStudyTask,
 } from "../db/studyArcDb";
+import { formatTime12h } from "../planner/availabilityEngine";
 import { getTodayIso } from "../utils/gamification";
 import { getLocalWeekRange } from "../utils/streakEngine";
 import { getSubjectVisualTheme } from "../utils/subjectTheme";
 import { calculateTaskCompletionXp } from "../utils/xpEngine";
-import { AdaptivePlannerView } from "./AdaptivePlannerView";
+import {
+  AdaptivePlannerView,
+  type AvailabilityPlanSignal,
+} from "./AdaptivePlannerView";
+import { AvailabilityManagerPanel } from "./AvailabilityManagerPanel";
 import { DailyRevisionBlock } from "./DailyRevisionBlock";
 
 interface PlannerViewProps {
@@ -47,6 +54,8 @@ interface PlannerViewProps {
   mistakes: MistakeRecord[];
   exams: ExamEventRecord[];
   recommendations: ScheduleRecommendationRecord[];
+  dailyAvailabilityRecords: DailyAvailabilityRecord[];
+  weeklyProfile: WeeklyAvailabilityProfileRecord;
   onStartFocusFromTask: (task: StudyTaskRecord) => void;
   onPracticeChapter: (chapter: ChapterRecord, topic?: string) => void;
   onOpenRevisionsTab: () => void;
@@ -77,6 +86,8 @@ export const PlannerView: React.FC<PlannerViewProps> = ({
   mistakes,
   exams,
   recommendations,
+  dailyAvailabilityRecords,
+  weeklyProfile,
   onStartFocusFromTask,
   onPracticeChapter,
   onOpenRevisionsTab,
@@ -85,6 +96,8 @@ export const PlannerView: React.FC<PlannerViewProps> = ({
   const [scope, setScope] = useState<PlanScope>("daily");
   const [selectedDate, setSelectedDate] = useState<string>(todayIso);
   const [statusFilter, setStatusFilter] = useState<TaskFilter>("all");
+  const [planRequestSignal, setPlanRequestSignal] =
+    useState<AvailabilityPlanSignal | null>(null);
 
   // Modal state for Add / Edit Task
   const [modalOpen, setModalOpen] = useState(false);
@@ -320,6 +333,25 @@ export const PlannerView: React.FC<PlannerViewProps> = ({
 
   return (
     <div className="space-y-6">
+      {/* P5 Amendment: Personal Availability & Commitment Manager */}
+      <AvailabilityManagerPanel
+        selectedDate={selectedDate}
+        dailyAvailabilityRecords={dailyAvailabilityRecords}
+        weeklyProfile={weeklyProfile}
+        onTriggerPlanWithAvailability={({
+          availability,
+          rescheduleMode,
+          rescheduleTrigger,
+        }) =>
+          setPlanRequestSignal({
+            key: Date.now(),
+            availability,
+            rescheduleMode,
+            rescheduleTrigger,
+          })
+        }
+      />
+
       {/* AI & Rule-Based Adaptive Planner + Exam Tracker */}
       <AdaptivePlannerView
         snapshot={snapshot}
@@ -330,6 +362,9 @@ export const PlannerView: React.FC<PlannerViewProps> = ({
         exams={exams}
         recommendations={recommendations}
         targetDate={selectedDate}
+        dailyAvailabilityRecords={dailyAvailabilityRecords}
+        weeklyProfile={weeklyProfile}
+        planRequestSignal={planRequestSignal}
       />
 
       {/* Permanent Daily Revision Block */}
@@ -570,6 +605,15 @@ export const PlannerView: React.FC<PlannerViewProps> = ({
                       </span>
                       <span aria-hidden="true">·</span>
                       <span className="font-mono tabular-nums">{task.plannedDate}</span>
+                      {task.scheduledStartTime && task.scheduledEndTime ? (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span className="font-mono tabular-nums text-emerald-600 dark:text-emerald-400">
+                            {formatTime12h(task.scheduledStartTime)}–
+                            {formatTime12h(task.scheduledEndTime)}
+                          </span>
+                        </>
+                      ) : null}
                       <span aria-hidden="true">·</span>
                       <span className="font-mono tabular-nums inline-flex items-center gap-1">
                         <Clock className="w-3 h-3" />

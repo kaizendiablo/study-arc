@@ -473,6 +473,150 @@ async function startServer() {
     }
   });
 
+  app.post("/api/ai/parse-availability", async (req: Request, res: Response) => {
+    try {
+      const { text, wakeTime, dateIso } = req.body as {
+        text?: string;
+        wakeTime?: string;
+        dateIso?: string;
+      };
+
+      if (!text || typeof text !== "string" || !text.trim()) {
+        res.status(400).json({ error: "Please enter your availability description." });
+        return;
+      }
+
+      const ai = getAiClient();
+      if (!ai) {
+        res.status(503).json({
+          error:
+            "Gemini API key is not configured. Offline availability parser will be used.",
+        });
+        return;
+      }
+
+      const interaction = await ai.interactions.create({
+        model: "gemini-4-hydrogen",
+        input: JSON.stringify({
+          dateIso: dateIso || null,
+          defaultWakeTime: wakeTime || "06:30",
+          studentText: text.trim(),
+          instructions: [
+            "Extract commitments (school, coaching, shop, family, personal_project, travel, sleep_rest, other) with flexibility ('fixed' or 'flexible').",
+            "Use 24-hour HH:MM strings for startTime/endTime when explicitly given; otherwise null.",
+            "NEVER fabricate exact start/end times or durations if omitted — mark ambiguous: true and add a concise clarification question.",
+            "Extract declaredStudyMinutes, totalFreeMinutes, sleepMinutes (in integer minutes) when mentioned, otherwise null.",
+            "List any cancelled categories (e.g. 'coaching' if 'no coaching today' or 'coaching cancelled').",
+            "Set rescheduleSignal to one of: none, less_time, more_time, unexpected_work, cancelled_commitment, extra_assignment.",
+          ],
+        }),
+        system_instruction:
+          "You are Study Arc's personal availability extractor. Convert a student's natural-language daily schedule into strictly valid JSON matching the schema. Always ask for clarification instead of guessing missing times or durations.",
+        store: false,
+        response_format: {
+          type: "text",
+          mime_type: "application/json",
+          schema: {
+            type: "object",
+            properties: {
+              declaredStudyMinutes: { type: ["integer", "null"] },
+              totalFreeMinutes: { type: ["integer", "null"] },
+              sleepMinutes: { type: ["integer", "null"] },
+              dayTypeHint: {
+                type: ["string", "null"],
+                enum: ["school_day", "coaching_day", "holiday", "weekend", "custom", null],
+              },
+              commitments: {
+                type: "array",
+                items: {
+                  type: "object",
+                  properties: {
+                    label: { type: "string" },
+                    category: {
+                      type: "string",
+                      enum: [
+                        "school",
+                        "coaching",
+                        "shop",
+                        "family",
+                        "personal_project",
+                        "travel",
+                        "sleep_rest",
+                        "other",
+                      ],
+                    },
+                    flexibility: { type: "string", enum: ["fixed", "flexible"] },
+                    startTime: { type: ["string", "null"] },
+                    endTime: { type: ["string", "null"] },
+                    durationMinutes: { type: ["integer", "null"] },
+                    ambiguous: { type: "boolean" },
+                    ambiguityReason: { type: ["string", "null"] },
+                  },
+                  required: ["label", "category", "flexibility", "ambiguous"],
+                },
+              },
+              cancelledCategories: {
+                type: "array",
+                items: { type: "string" },
+              },
+              clarifications: {
+                type: "array",
+                items: {
+                  type: "object",
+                  properties: {
+                    field: {
+                      type: "string",
+                      enum: ["startTime", "endTime", "durationMinutes", "studyBudget", "general"],
+                    },
+                    question: { type: "string" },
+                    commitmentLabel: { type: ["string", "null"] },
+                  },
+                  required: ["field", "question"],
+                },
+              },
+              rescheduleSignal: {
+                type: "string",
+                enum: [
+                  "none",
+                  "less_time",
+                  "more_time",
+                  "unexpected_work",
+                  "cancelled_commitment",
+                  "extra_assignment",
+                ],
+              },
+              summaryNotes: {
+                type: "array",
+                items: { type: "string" },
+              },
+            },
+            required: [
+              "commitments",
+              "cancelledCategories",
+              "clarifications",
+              "rescheduleSignal",
+              "summaryNotes",
+            ],
+          },
+        },
+      });
+
+      const raw = interaction.output_text?.trim();
+      if (!raw) {
+        res.status(502).json({ error: "AI availability parser returned an empty response." });
+        return;
+      }
+
+      const parsed = JSON.parse(raw) as Record<string, unknown>;
+      res.json(parsed);
+    } catch (error) {
+      const message =
+        error instanceof Error ? error.message : "Unexpected availability parsing error.";
+      console.error("[AI Parse Availability Error]", message);
+      res.status(500).json({ error: message });
+    }
+  });
+
   app.post("/api/ai/planner", async (req: Request, res: Response) => {
     try {
       const {
@@ -484,9 +628,17 @@ async function startServer() {
         academicLevel,
         preferredSubjects,
         overdueCount,
+        adherenceStats,
         revisionsDueCount,
         upcomingExams,
         topRecommendations,
+        commitments,
+        freeSlots,
+        bufferMinutes,
+        availabilityMode,
+        rescheduleMode,
+        rescheduleTrigger,
+        examStrategyNote,
         instructions,
       } = req.body as {
         scope?: "daily" | "weekly";
@@ -497,6 +649,7 @@ async function startServer() {
         academicLevel?: string;
         preferredSubjects?: string[];
         overdueCount?: number;
+        adherenceStats?: { completedTasks: number; pendingTasks: number };
         revisionsDueCount?: number;
         upcomingExams?: Array<{ title: string; subjectId: string; examDate: string }>;
         topRecommendations?: Array<{
@@ -507,8 +660,26 @@ async function startServer() {
           recommendedDifficulty: string;
           needsConceptualLearning: boolean;
           revisionDue: boolean;
+          marksWeight?: number;
+          weightageVerified?: boolean;
+          internalImportance?: string;
+          progressPercent?: number;
           reasons: string[];
         }>;
+        commitments?: Array<{
+          label: string;
+          category: string;
+          flexibility: string;
+          startTime?: string | null;
+          endTime?: string | null;
+          durationMinutes?: number | null;
+        }>;
+        freeSlots?: Array<{ startTime: string; endTime: string; durationMinutes: number }>;
+        bufferMinutes?: number;
+        availabilityMode?: "low" | "normal" | "high";
+        rescheduleMode?: boolean;
+        rescheduleTrigger?: string;
+        examStrategyNote?: string;
         instructions?: string;
       };
 
@@ -531,18 +702,30 @@ async function startServer() {
           academicLevel,
           preferredSubjects,
           overdueCount,
+          adherenceStats,
           revisionsDueCount,
           upcomingExams,
           topRecommendations,
+          commitments: commitments ?? [],
+          freeSlots: freeSlots ?? [],
+          bufferMinutes: bufferMinutes ?? 15,
+          availabilityMode: availabilityMode || "normal",
+          rescheduleMode: Boolean(rescheduleMode),
+          rescheduleTrigger: rescheduleTrigger || null,
+          examStrategyNote: examStrategyNote || "",
           studentInstructions: instructions || "",
           rules: [
             "ONLY use chapterId and subjectId values provided inside topRecommendations.",
-            "Respect dailyAvailableMinutes strictly (leave room for breaks after >= 50m study).",
-            "Do NOT replace existing tasks; propose additive or catch-up blocks with clear reason and completionCriteria.",
+            "NEVER schedule study blocks during fixed commitments; only fit inside freeSlots respecting bufferMinutes.",
+            "Total plannedMinutes per day MUST NEVER exceed dailyAvailableMinutes.",
+            "Include a short Break (10m) after >= 50m focused study when budget permits.",
+            "When availabilityMode is 'low', prioritize essential revision, weak/high-weightage chapters, and keep question counts realistic (2-4 Qs).",
+            "When availabilityMode is 'high', include extra practice and timed mock-test preparation without overloading.",
+            "Do NOT delete or overwrite completed/historical tasks; propose clean blocks with clear reason and completionCriteria.",
           ],
         }),
         system_instruction:
-          "You are Study Arc's adaptive academic scheduler. Return strictly valid JSON proposing realistic study blocks (Learning, Practice, Assessment, Revision, Break) using ONLY chapterIds from topRecommendations.",
+          "You are Study Arc's adaptive academic scheduler. Return strictly valid JSON proposing realistic study blocks (Learning, Practice, Assessment, Revision, Break) using ONLY chapterIds from topRecommendations, respecting fixed commitments and dailyAvailableMinutes strictly.",
         store: false,
         response_format: {
           type: "text",
