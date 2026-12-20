@@ -24,20 +24,19 @@ import {
 import type {
   AcademicLevelNumber,
   AcademicLevelRequirementRule,
-  AcademicProgressionHistoryRecord,
   ChapterDependencyRecord,
   ChapterRecord,
   DependencyStrength,
   SubjectRecord,
 } from "../types";
 import { getSubjectVisualTheme } from "../utils/subjectTheme";
+import { useProgressionHistory } from "../hooks/useScopedQueries";
 
 interface AcademicLevelViewProps {
   snapshot: CentralAcademicSnapshot;
   subjects: SubjectRecord[];
   chapters: ChapterRecord[];
   dependencies: ChapterDependencyRecord[];
-  progressionHistory: AcademicProgressionHistoryRecord[];
   onStartLevelAssessment: (targetLevel: AcademicLevelNumber) => void;
   onGoToQuestionForge: () => void;
 }
@@ -47,10 +46,10 @@ export const AcademicLevelView: React.FC<AcademicLevelViewProps> = ({
   subjects,
   chapters,
   dependencies,
-  progressionHistory,
   onStartLevelAssessment,
   onGoToQuestionForge,
 }) => {
+  const progressionHistory = useProgressionHistory();
   const { progression, policy } = snapshot;
 
   // Policy Editor state

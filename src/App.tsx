@@ -39,10 +39,7 @@ import {
   resetDatabaseToCleanPlaceholders,
   syncCurriculumFromManifest,
 } from "./db/studyArcDb";
-import {
-  createInitialCurriculumMeta,
-  createInitialSourceFetchStates,
-} from "./curriculum/curriculumSyncEngine";
+import { createInitialCurriculumMeta } from "./curriculum/curriculumSyncEngine";
 import {
   fetchCurriculumManifestWithCache,
   getConfiguredManifestUrl,
@@ -53,7 +50,6 @@ import {
   createDefaultProgressionPolicy,
   createDefaultStudentProfile,
 } from "./academic/academicProgression";
-import { createDefaultWeeklyAvailabilityProfile } from "./planner/availabilityEngine";
 import {
   getOverallReadinessFromChapters,
   getRankForXp,
@@ -64,22 +60,44 @@ import {
 import { calculateStudyStreak } from "./utils/streakEngine";
 import { getSubjectVisualTheme } from "./utils/subjectTheme";
 import { getPlayerLevelInfo } from "./utils/xpEngine";
-import { AcademicLevelView } from "./components/AcademicLevelView";
-import { CurriculumIntelligenceView } from "./components/CurriculumIntelligenceView";
 import { OverviewView } from "./components/OverviewView";
-import { PlannerView } from "./components/PlannerView";
-import {
-  QuestionForgeView,
-  type QuestionForgeLaunchContext,
-} from "./components/QuestionForgeView";
-import { SyllabusView } from "./components/SyllabusView";
-import { RevisionsView } from "./components/RevisionsView";
-import { StudentProfileView } from "./components/StudentProfileView";
-import {
-  FocusTimerView,
-  type FocusLaunchPlan,
-} from "./components/FocusTimerView";
+import { LazyViewContainer } from "./components/LazyViewBoundary";
 import { RankEmblem } from "./components/RankEmblem";
+import type { QuestionForgeLaunchContext } from "./components/QuestionForgeView";
+import type { FocusLaunchPlan } from "./components/FocusTimerView";
+
+const PlannerView = React.lazy(() =>
+  import("./components/PlannerView").then((m) => ({ default: m.PlannerView }))
+);
+const SyllabusView = React.lazy(() =>
+  import("./components/SyllabusView").then((m) => ({ default: m.SyllabusView }))
+);
+const QuestionForgeView = React.lazy(() =>
+  import("./components/QuestionForgeView").then((m) => ({
+    default: m.QuestionForgeView,
+  }))
+);
+const RevisionsView = React.lazy(() =>
+  import("./components/RevisionsView").then((m) => ({ default: m.RevisionsView }))
+);
+const FocusTimerView = React.lazy(() =>
+  import("./components/FocusTimerView").then((m) => ({ default: m.FocusTimerView }))
+);
+const AcademicLevelView = React.lazy(() =>
+  import("./components/AcademicLevelView").then((m) => ({
+    default: m.AcademicLevelView,
+  }))
+);
+const CurriculumIntelligenceView = React.lazy(() =>
+  import("./components/CurriculumIntelligenceView").then((m) => ({
+    default: m.CurriculumIntelligenceView,
+  }))
+);
+const StudentProfileView = React.lazy(() =>
+  import("./components/StudentProfileView").then((m) => ({
+    default: m.StudentProfileView,
+  }))
+);
 
 const EMPTY_PROGRESS: ProgressRecord = {
   id: "main",
@@ -92,11 +110,11 @@ const EMPTY_PROGRESS: ProgressRecord = {
   updatedAt: "",
 };
 
+const EMPTY_QUESTIONS_INPUT: never[] = [];
+const EMPTY_TASKS_INPUT: never[] = [];
 const DEFAULT_PROFILE_FALLBACK = createDefaultStudentProfile(120);
 const DEFAULT_POLICY_FALLBACK = createDefaultProgressionPolicy();
 const DEFAULT_CURRICULUM_META = createInitialCurriculumMeta();
-const DEFAULT_CURRICULUM_SOURCES = createInitialSourceFetchStates();
-const DEFAULT_WEEKLY_AVAILABILITY = createDefaultWeeklyAvailabilityProfile();
 
 export function App() {
   const [preferences, setPreferences] = useState<UserPreferences>(() =>
@@ -170,29 +188,20 @@ export function App() {
     return () => window.removeEventListener("keydown", onKey);
   }, [mobileDrawerOpen]);
 
+  // Shared core live queries (required by sidebar, header, and Central Academic Engine)
   const subjects =
     useLiveQuery(() => db.subjects.orderBy("order").toArray(), [], SUBJECTS) ??
     SUBJECTS;
   const chapters =
     useLiveQuery(() => db.chapters.toArray(), [], []) ?? [];
-  const missions =
-    useLiveQuery(() => db.missions.toArray(), [], []) ?? [];
   const sessions =
     useLiveQuery(
       () => db.studySessions.orderBy("completedAt").reverse().toArray(),
       [],
       []
     ) ?? [];
-  const tasks =
-    useLiveQuery(() => db.studyTasks.toArray(), [], []) ?? [];
   const revisions =
     useLiveQuery(() => db.revisionItems.toArray(), [], []) ?? [];
-  const xpTransactions =
-    useLiveQuery(
-      () => db.xpTransactions.orderBy("createdAt").reverse().toArray(),
-      [],
-      []
-    ) ?? [];
   const practiceLogs =
     useLiveQuery(
       () => db.practiceLogs.orderBy("recordedAt").reverse().toArray(),
@@ -203,7 +212,7 @@ export function App() {
     useLiveQuery(() => db.progress.get("main"), [], EMPTY_PROGRESS) ??
     EMPTY_PROGRESS;
 
-  // Phase 4 live queries
+  // Shared Phase 4 engine queries
   const studentProfile =
     useLiveQuery(
       () => db.studentProfile.get("main"),
@@ -216,21 +225,23 @@ export function App() {
       [],
       DEFAULT_POLICY_FALLBACK
     ) ?? DEFAULT_POLICY_FALLBACK;
-  const academicProgressionHistory =
+  const latestLoggedLevel =
     useLiveQuery(
-      () => db.academicProgressionHistory.orderBy("achievedAt").reverse().toArray(),
+      () =>
+        db.academicProgressionHistory
+          .orderBy("achievedAt")
+          .reverse()
+          .first()
+          .then((row) => row?.toLevel ?? 1),
       [],
-      []
-    ) ?? [];
+      1
+    ) ?? 1;
   const exams =
     useLiveQuery(() => db.exams.orderBy("examDate").toArray(), [], []) ?? [];
   const chapterDependencies =
     useLiveQuery(() => db.chapterDependencies.toArray(), [], []) ?? [];
   const prerequisiteUnlocks =
     useLiveQuery(() => db.prerequisiteUnlocks.toArray(), [], []) ?? [];
-  const questions =
-    useLiveQuery(() => db.questions.orderBy("createdAt").reverse().toArray(), [], []) ??
-    [];
   const questionAttempts =
     useLiveQuery(
       () => db.questionAttempts.orderBy("attemptedAt").reverse().toArray(),
@@ -246,75 +257,16 @@ export function App() {
   const mistakes =
     useLiveQuery(() => db.mistakes.orderBy("createdAt").reverse().toArray(), [], []) ??
     [];
-  const scheduleRecommendations =
-    useLiveQuery(
-      () => db.scheduleRecommendations.orderBy("createdAt").reverse().toArray(),
-      [],
-      []
-    ) ?? [];
 
-  // Phase 4.1 Curriculum Intelligence live queries
+  // Shared lightweight curriculum metadata & scalar pending badge count
   const curriculumMeta =
     useLiveQuery(
       () => db.curriculumMeta.get("main"),
       [],
       DEFAULT_CURRICULUM_META
     ) ?? DEFAULT_CURRICULUM_META;
-  const curriculumSources =
-    useLiveQuery(
-      () => db.curriculumSources.toArray(),
-      [],
-      DEFAULT_CURRICULUM_SOURCES
-    ) ?? DEFAULT_CURRICULUM_SOURCES;
-  const curriculumPendingUpdates =
-    useLiveQuery(
-      () =>
-        db.curriculumPendingUpdates
-          .toArray()
-          .then((rows) =>
-            rows.sort((a, b) =>
-              (b.detectedAt ?? "").localeCompare(a.detectedAt ?? "")
-            )
-          ),
-      [],
-      []
-    ) ?? [];
-  const curriculumUpdateHistory =
-    useLiveQuery(
-      () =>
-        db.curriculumUpdateHistory
-          .toArray()
-          .then((rows) =>
-            rows.sort((a, b) =>
-              (b.recordedAt ?? "").localeCompare(a.recordedAt ?? "")
-            )
-          ),
-      [],
-      []
-    ) ?? [];
-  const chapterIdMappings =
-    useLiveQuery(
-      () =>
-        db.chapterIdMappings
-          .toArray()
-          .then((rows) =>
-            rows.sort((a, b) =>
-              (b.mappedAt ?? "").localeCompare(a.mappedAt ?? "")
-            )
-          ),
-      [],
-      []
-    ) ?? [];
-
-  // P5 Amendment Personal Availability live queries (using .toArray() / .get())
-  const dailyAvailability =
-    useLiveQuery(() => db.dailyAvailability.toArray(), [], []) ?? [];
-  const weeklyAvailability =
-    useLiveQuery(
-      () => db.weeklyAvailability.get("main"),
-      [],
-      DEFAULT_WEEKLY_AVAILABILITY
-    ) ?? DEFAULT_WEEKLY_AVAILABILITY;
+  const pendingCurriculumUpdatesCount =
+    useLiveQuery(() => db.curriculumPendingUpdates.count(), [], 0) ?? 0;
 
   const runManifestCheckAndSync = useCallback(
     async (options?: { attemptLiveServer?: boolean; force?: boolean; silent?: boolean }) => {
@@ -446,6 +398,8 @@ export function App() {
     });
   }, [dbReady, runManifestCheckAndSync]);
 
+  // Only dailyGoalMinutes affects buildCentralAcademicSnapshot (darkMode/examDate/streakMinMinutes do not).
+  const engineDailyGoalMinutes = preferences.dailyGoalMinutes;
   const centralSnapshot = useMemo(
     () =>
       buildCentralAcademicSnapshot({
@@ -455,17 +409,21 @@ export function App() {
         chapters,
         dependencies: chapterDependencies,
         unlocks: prerequisiteUnlocks,
-        questions,
+        questions: EMPTY_QUESTIONS_INPUT,
         questionAttempts,
         assessmentResults,
         mistakes,
         sessions,
         revisions,
         practiceLogs,
-        tasks,
+        tasks: EMPTY_TASKS_INPUT,
         exams,
-        progress,
-        preferences,
+        progress: EMPTY_PROGRESS,
+        preferences: {
+          dailyGoalMinutes: engineDailyGoalMinutes,
+          boardExamDate: "",
+          darkMode: false,
+        },
       }),
     [
       studentProfile,
@@ -474,24 +432,20 @@ export function App() {
       chapters,
       chapterDependencies,
       prerequisiteUnlocks,
-      questions,
       questionAttempts,
       assessmentResults,
       mistakes,
       sessions,
       revisions,
       practiceLogs,
-      tasks,
       exams,
-      progress,
-      preferences,
+      engineDailyGoalMinutes,
     ]
   );
 
   // Record hybrid academic progression milestones persistently when earned
   useEffect(() => {
     if (!dbReady || chapters.length === 0) return;
-    const latestLoggedLevel = academicProgressionHistory[0]?.toLevel ?? 1;
     if (centralSnapshot.progression.currentLevel > latestLoggedLevel) {
       const hasLevelPass = centralSnapshot.progression.passedLevelAssessments.includes(
         centralSnapshot.progression.currentLevel
@@ -509,7 +463,7 @@ export function App() {
   }, [
     dbReady,
     chapters.length,
-    academicProgressionHistory,
+    latestLoggedLevel,
     centralSnapshot.progression.currentLevel,
     centralSnapshot.progression.currentRule.title,
     centralSnapshot.progression.syllabusCompletionPercent,
@@ -693,14 +647,28 @@ export function App() {
     setMobileDrawerOpen(false);
   };
 
-  const rank = getRankForXp(progress.xp);
-  const levelInfo = getPlayerLevelInfo(progress.xp);
-  const readiness = getOverallReadinessFromChapters(subjects, chapters);
-  const streakResult = calculateStudyStreak({
-    sessions,
-    minDailyMinutes: preferences.streakMinMinutes ?? 25,
-    previousLongestStreak: progress.longestStreakDays ?? progress.streakDays,
-  });
+  const rank = useMemo(() => getRankForXp(progress.xp), [progress.xp]);
+  const levelInfo = useMemo(() => getPlayerLevelInfo(progress.xp), [progress.xp]);
+  const readiness = useMemo(
+    () => getOverallReadinessFromChapters(subjects, chapters),
+    [subjects, chapters]
+  );
+  const streakResult = useMemo(
+    () =>
+      calculateStudyStreak({
+        sessions,
+        minDailyMinutes: preferences.streakMinMinutes ?? 25,
+        previousLongestStreak: progress.longestStreakDays ?? progress.streakDays,
+      }),
+    [sessions, preferences.streakMinMinutes, progress.longestStreakDays, progress.streakDays]
+  );
+  const subjectStatsMap = useMemo(() => {
+    const map = new Map<SubjectId, ReturnType<typeof getSubjectProgressStats>>();
+    for (const subj of subjects) {
+      map.set(subj.id, getSubjectProgressStats(subj.id, chapters));
+    }
+    return map;
+  }, [subjects, chapters]);
 
   const navItems: Array<{
     id: ActiveTab;
@@ -719,7 +687,7 @@ export function App() {
       id: "curriculum",
       label: "Curriculum Sync",
       icon: Globe,
-      badgeCount: curriculumPendingUpdates.length,
+      badgeCount: pendingCurriculumUpdatesCount,
     },
     { id: "profile", label: "Profile", icon: User },
   ];
@@ -815,7 +783,7 @@ export function App() {
         </p>
         <div className="space-y-1">
           {subjects.map((subj) => {
-            const stats = getSubjectProgressStats(subj.id, chapters);
+            const stats = subjectStatsMap.get(subj.id) ?? { percent: 0 };
             const theme = getSubjectVisualTheme(subj.id);
             const isActiveSubject =
               activeTab === "syllabus" && syllabusSubject === subj.id;
@@ -1037,16 +1005,14 @@ export function App() {
                   subjects={subjects}
                   chapters={chapters}
                   sessions={sessions}
-                  tasks={tasks}
                   revisions={revisions}
                   mistakes={mistakes}
                   exams={exams}
-                  xpTransactions={xpTransactions}
                   practiceLogs={practiceLogs}
                   progress={progress}
                   preferences={preferences}
                   curriculumMeta={curriculumMeta}
-                  pendingCurriculumUpdatesCount={curriculumPendingUpdates.length}
+                  pendingCurriculumUpdatesCount={pendingCurriculumUpdatesCount}
                   isRefreshingCurriculum={isRefreshingCurriculum}
                   onRefreshCurriculum={() =>
                     runManifestCheckAndSync({
@@ -1076,122 +1042,124 @@ export function App() {
               ) : null}
 
               {activeTab === "planner" ? (
-                <PlannerView
-                  snapshot={centralSnapshot}
-                  subjects={subjects}
-                  chapters={chapters}
-                  tasks={tasks}
-                  revisions={revisions}
-                  mistakes={mistakes}
-                  exams={exams}
-                  recommendations={scheduleRecommendations}
-                  dailyAvailabilityRecords={dailyAvailability}
-                  weeklyProfile={weeklyAvailability}
-                  onStartFocusFromTask={handleStartFocusFromTask}
-                  onPracticeChapter={handlePracticeChapter}
-                  onOpenRevisionsTab={() => setActiveTab("revisions")}
-                />
+                <LazyViewContainer viewName="Planner">
+                  <PlannerView
+                    snapshot={centralSnapshot}
+                    subjects={subjects}
+                    chapters={chapters}
+                    revisions={revisions}
+                    mistakes={mistakes}
+                    exams={exams}
+                    onStartFocusFromTask={handleStartFocusFromTask}
+                    onPracticeChapter={handlePracticeChapter}
+                    onOpenRevisionsTab={() => setActiveTab("revisions")}
+                  />
+                </LazyViewContainer>
               ) : null}
 
               {activeTab === "syllabus" ? (
-                <SyllabusView
-                  snapshot={centralSnapshot}
-                  subjects={subjects}
-                  chapters={chapters}
-                  missions={missions}
-                  sessions={sessions}
-                  revisions={revisions}
-                  practiceLogs={practiceLogs}
-                  questions={questions}
-                  unlocks={prerequisiteUnlocks}
-                  selectedSubject={syllabusSubject}
-                  onSelectSubject={setSyllabusSubject}
-                  onStartFocusOnChapter={handleStartFocusOnChapter}
-                  onPracticeChapter={handlePracticeChapter}
-                />
+                <LazyViewContainer viewName="Syllabus">
+                  <SyllabusView
+                    snapshot={centralSnapshot}
+                    subjects={subjects}
+                    chapters={chapters}
+                    sessions={sessions}
+                    revisions={revisions}
+                    practiceLogs={practiceLogs}
+                    unlocks={prerequisiteUnlocks}
+                    selectedSubject={syllabusSubject}
+                    onSelectSubject={setSyllabusSubject}
+                    onStartFocusOnChapter={handleStartFocusOnChapter}
+                    onPracticeChapter={handlePracticeChapter}
+                  />
+                </LazyViewContainer>
               ) : null}
 
               {activeTab === "questions" ? (
-                <QuestionForgeView
-                  snapshot={centralSnapshot}
-                  subjects={subjects}
-                  chapters={chapters}
-                  questions={questions}
-                  attempts={questionAttempts}
-                  assessmentResults={assessmentResults}
-                  mistakes={mistakes}
-                  launchContext={questionLaunchContext}
-                />
+                <LazyViewContainer viewName="Question Forge">
+                  <QuestionForgeView
+                    snapshot={centralSnapshot}
+                    subjects={subjects}
+                    chapters={chapters}
+                    attempts={questionAttempts}
+                    assessmentResults={assessmentResults}
+                    mistakes={mistakes}
+                    launchContext={questionLaunchContext}
+                  />
+                </LazyViewContainer>
               ) : null}
 
               {activeTab === "revisions" ? (
-                <RevisionsView
-                  subjects={subjects}
-                  chapters={chapters}
-                  revisions={revisions}
-                />
+                <LazyViewContainer viewName="Revisions">
+                  <RevisionsView
+                    subjects={subjects}
+                    chapters={chapters}
+                    revisions={revisions}
+                  />
+                </LazyViewContainer>
               ) : null}
 
               {activeTab === "focus" ? (
-                <FocusTimerView
-                  subjects={subjects}
-                  chapters={chapters}
-                  initialChapter={targetChapter}
-                  launchPlan={focusLaunchPlan}
-                  sessions={sessions}
-                  onLogSession={handleLogSession}
-                />
+                <LazyViewContainer viewName="Focus Timer">
+                  <FocusTimerView
+                    subjects={subjects}
+                    chapters={chapters}
+                    initialChapter={targetChapter}
+                    launchPlan={focusLaunchPlan}
+                    sessions={sessions}
+                    onLogSession={handleLogSession}
+                  />
+                </LazyViewContainer>
               ) : null}
 
               {activeTab === "academic" ? (
-                <AcademicLevelView
-                  snapshot={centralSnapshot}
-                  subjects={subjects}
-                  chapters={chapters}
-                  dependencies={chapterDependencies}
-                  progressionHistory={academicProgressionHistory}
-                  onStartLevelAssessment={handleStartLevelAssessment}
-                  onGoToQuestionForge={() => setActiveTab("questions")}
-                />
+                <LazyViewContainer viewName="Academic Level">
+                  <AcademicLevelView
+                    snapshot={centralSnapshot}
+                    subjects={subjects}
+                    chapters={chapters}
+                    dependencies={chapterDependencies}
+                    onStartLevelAssessment={handleStartLevelAssessment}
+                    onGoToQuestionForge={() => setActiveTab("questions")}
+                  />
+                </LazyViewContainer>
               ) : null}
 
               {activeTab === "curriculum" ? (
-                <CurriculumIntelligenceView
-                  meta={curriculumMeta}
-                  sources={curriculumSources}
-                  pendingUpdates={curriculumPendingUpdates}
-                  updateHistory={curriculumUpdateHistory}
-                  chapterMappings={chapterIdMappings}
-                  subjects={subjects}
-                  chapters={chapters}
-                  isRefreshing={isRefreshingCurriculum}
-                  refreshNotice={curriculumRefreshNotice}
-                  onRefreshNow={() =>
-                    runManifestCheckAndSync({
-                      attemptLiveServer: true,
-                      force: true,
-                      silent: false,
-                    })
-                  }
-                  onOpenSyllabusSubject={handleSelectSubject}
-                />
+                <LazyViewContainer viewName="Curriculum Sync">
+                  <CurriculumIntelligenceView
+                    meta={curriculumMeta}
+                    subjects={subjects}
+                    chapters={chapters}
+                    isRefreshing={isRefreshingCurriculum}
+                    refreshNotice={curriculumRefreshNotice}
+                    onRefreshNow={() =>
+                      runManifestCheckAndSync({
+                        attemptLiveServer: true,
+                        force: true,
+                        silent: false,
+                      })
+                    }
+                    onOpenSyllabusSubject={handleSelectSubject}
+                  />
+                </LazyViewContainer>
               ) : null}
 
               {activeTab === "profile" ? (
-                <StudentProfileView
-                  snapshot={centralSnapshot}
-                  subjects={subjects}
-                  sessions={sessions}
-                  revisions={revisions}
-                  attempts={questionAttempts}
-                  xpTransactions={xpTransactions}
-                  progressionHistory={academicProgressionHistory}
-                  progress={progress}
-                  streakDays={streakResult.currentStreak}
-                  longestStreakDays={streakResult.longestStreak}
-                  onPracticeChapter={(ch) => handlePracticeChapter(ch)}
-                  onOpenAcademicLevelView={() => setActiveTab("academic")}
-                />
+                <LazyViewContainer viewName="Student Profile">
+                  <StudentProfileView
+                    snapshot={centralSnapshot}
+                    subjects={subjects}
+                    sessions={sessions}
+                    revisions={revisions}
+                    attempts={questionAttempts}
+                    progress={progress}
+                    streakDays={streakResult.currentStreak}
+                    longestStreakDays={streakResult.longestStreak}
+                    onPracticeChapter={(ch) => handlePracticeChapter(ch)}
+                    onOpenAcademicLevelView={() => setActiveTab("academic")}
+                  />
+                </LazyViewContainer>
               ) : null}
             </div>
           )}

@@ -18,12 +18,8 @@ import {
 } from "lucide-react";
 import { getSubjectById } from "../data/curriculum";
 import type {
-  ChapterIdMappingRecord,
   ChapterRecord,
-  CurriculumChangeItem,
   CurriculumMetaRecord,
-  CurriculumUpdateHistoryRecord,
-  SourceFetchState,
   SubjectId,
   SubjectRecord,
 } from "../types";
@@ -38,13 +34,10 @@ import {
 } from "../curriculum/manifestClient";
 import { CBSE_PRIMARY_CURRICULUM_PORTAL_2026_27 } from "../curriculum/sourceRegistry";
 import { getSubjectVisualTheme } from "../utils/subjectTheme";
+import { useCurriculumScopedData } from "../hooks/useScopedQueries";
 
 interface CurriculumIntelligenceViewProps {
   meta: CurriculumMetaRecord;
-  sources: SourceFetchState[];
-  pendingUpdates: CurriculumChangeItem[];
-  updateHistory: CurriculumUpdateHistoryRecord[];
-  chapterMappings: ChapterIdMappingRecord[];
   subjects: SubjectRecord[];
   chapters: ChapterRecord[];
   isRefreshing: boolean;
@@ -94,10 +87,6 @@ function connectionBadge(status: CurriculumMetaRecord["connectionStatus"]) {
 
 export const CurriculumIntelligenceView: React.FC<CurriculumIntelligenceViewProps> = ({
   meta,
-  sources,
-  pendingUpdates,
-  updateHistory,
-  chapterMappings,
   subjects,
   chapters,
   isRefreshing,
@@ -105,6 +94,12 @@ export const CurriculumIntelligenceView: React.FC<CurriculumIntelligenceViewProp
   onRefreshNow,
   onOpenSyllabusSubject,
 }) => {
+  const {
+    sources,
+    pendingUpdates,
+    updateHistory,
+    chapterMappings,
+  } = useCurriculumScopedData();
   const [manifestInput, setManifestInput] = useState<string>(() =>
     getConfiguredManifestUrl()
   );

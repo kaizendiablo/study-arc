@@ -20,7 +20,6 @@ import {
   validateConfiguredSubjects,
 } from "../profile/studentProfileService";
 import type {
-  AcademicProgressionHistoryRecord,
   AdaptiveChapterState,
   ChapterRecord,
   ProgressRecord,
@@ -29,12 +28,15 @@ import type {
   StudySessionLog,
   SubjectId,
   SubjectRecord,
-  XpTransactionRecord,
 } from "../types";
 import { getRankForXp, toLocalIsoDate } from "../utils/gamification";
 import { getSubjectVisualTheme } from "../utils/subjectTheme";
 import { getPlayerLevelInfo } from "../utils/xpEngine";
 import { RankEmblem } from "./RankEmblem";
+import {
+  useProgressionHistory,
+  useXpTransactions,
+} from "../hooks/useScopedQueries";
 
 interface StudentProfileViewProps {
   snapshot: CentralAcademicSnapshot;
@@ -42,8 +44,6 @@ interface StudentProfileViewProps {
   sessions: StudySessionLog[];
   revisions: RevisionItemRecord[];
   attempts: QuestionAttemptRecord[];
-  xpTransactions: XpTransactionRecord[];
-  progressionHistory: AcademicProgressionHistoryRecord[];
   progress: ProgressRecord;
   streakDays: number;
   longestStreakDays: number;
@@ -57,14 +57,14 @@ export const StudentProfileView: React.FC<StudentProfileViewProps> = ({
   sessions,
   revisions,
   attempts,
-  xpTransactions,
-  progressionHistory,
   progress,
   streakDays,
   longestStreakDays,
   onPracticeChapter,
   onOpenAcademicLevelView,
 }) => {
+  const xpTransactions = useXpTransactions();
+  const progressionHistory = useProgressionHistory();
   const { profile, progression, subjectSummaries, chapterList, practiceSummary } =
     snapshot;
 
