@@ -4,8 +4,13 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { GoogleGenAI } from "@google/genai";
-import type { CurriculumManifest } from "./src/types";
+import type { CurriculumManifest, OfficialPyqCatalogue } from "./src/types";
 import { runOfficialCbseMonitor } from "./src/curriculum/pdfExtractor.ts";
+import {
+  buildCatalogueInventoryAndSummary,
+  extractSingleOfficialPdf,
+  runOfficialCbsePyqSync,
+} from "./src/pyq/officialPyqSync.ts";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -105,6 +110,136 @@ async function startServer() {
         failures: [message],
         error: message,
       });
+    }
+  });
+
+  const pyqCataloguePath = path.join(__dirname, "public", "pyq", "cbse-pyq-catalogue.json");
+
+  const readStoredPyqCatalogue = async (): Promise<OfficialPyqCatalogue | null> => {
+    try {
+      const raw = await fs.readFile(pyqCataloguePath, "utf8");
+      const parsed = JSON.parse(raw) as OfficialPyqCatalogue;
+      return parsed?.schema === "study-arc-cbse-pyq-catalogue" ? parsed : null;
+    } catch {
+      return null;
+    }
+  };
+
+  const writeStoredPyqCatalogue = async (catalogue: OfficialPyqCatalogue): Promise<void> => {
+    await fs.mkdir(path.dirname(pyqCataloguePath), { recursive: true });
+    const tmpPath = `${pyqCataloguePath}.tmp`;
+    await fs.writeFile(tmpPath, `${JSON.stringify(catalogue, null, 2)}\n`, "utf8");
+    await fs.rename(tmpPath, pyqCataloguePath);
+  };
+
+  app.get("/api/pyq/catalogue", async (req: Request, res: Response) => {
+    const catalogue = await readStoredPyqCatalogue();
+    if (!catalogue) {
+      res.status(404).json({ error: "No official CBSE PYQ catalogue has been generated yet." });
+      return;
+    }
+    const etag = `"${catalogue.generatedAt}-${catalogue.papers.length}-${catalogue.extractedQuestions.length}"`;
+    res.setHeader("ETag", etag);
+    res.setHeader("Cache-Control", "no-cache");
+    if (req.headers["if-none-match"] === etag) {
+      res.status(304).end();
+      return;
+    }
+    res.json(catalogue);
+  });
+
+  app.post("/api/pyq/refresh", async (_req: Request, res: Response) => {
+    const previousCatalogue = await readStoredPyqCatalogue();
+    try {
+      const result = await runOfficialCbsePyqSync({
+        previousCatalogue,
+        generator: "server_sync",
+        extractDirectPdfs: true,
+        includeSamplePapers: true,
+      });
+
+      if (!result.anyNetworkSuccess) {
+        res.status(502).json({
+          anyNetworkSuccess: false,
+          catalogue: previousCatalogue,
+          failures: result.failures,
+          error:
+            "Unable to reach official CBSE portals (cbse.gov.in / cbseacademic.nic.in). Preserving existing catalogue.",
+        });
+        return;
+      }
+
+      await writeStoredPyqCatalogue(result.catalogue);
+      res.json({
+        anyNetworkSuccess: true,
+        catalogue: result.catalogue,
+        failures: result.failures,
+      });
+    } catch (error) {
+      const message =
+        error instanceof Error ? error.message : "Unexpected PYQ catalogue refresh error.";
+      res.status(500).json({
+        anyNetworkSuccess: false,
+        catalogue: previousCatalogue,
+        failures: [message],
+        error: message,
+      });
+    }
+  });
+
+  app.post("/api/pyq/extract-paper", async (req: Request, res: Response) => {
+    const { paperId } = req.body as { paperId?: string };
+    if (!paperId || typeof paperId !== "string" || !paperId.trim()) {
+      res.status(400).json({ error: "paperId is required." });
+      return;
+    }
+    const catalogue = await readStoredPyqCatalogue();
+    if (!catalogue) {
+      res.status(404).json({ error: "Official CBSE PYQ catalogue is not available yet." });
+      return;
+    }
+    // Look up paper strictly inside the server's official catalogue (never accept client URLs).
+    const paper = catalogue.papers.find(
+      (p) => p.id === paperId.trim() && p.managedBy === "official_cbse_sync"
+    );
+    if (!paper) {
+      res.status(404).json({ error: "Official paper record not found in catalogue." });
+      return;
+    }
+    try {
+      const extracted = await extractSingleOfficialPdf(paper, { force: true });
+      const nextPapers = catalogue.papers.map((p) =>
+        p.id === extracted.paper.id ? extracted.paper : p
+      );
+      const otherQuestions = catalogue.extractedQuestions.filter(
+        (q) => q.pyqPaperId !== extracted.paper.id
+      );
+      const nextQuestions = [...otherQuestions, ...extracted.questions];
+      const { inventory, summary } = buildCatalogueInventoryAndSummary(
+        nextPapers,
+        nextQuestions,
+        catalogue.targetSubjects,
+        catalogue.targetYears
+      );
+      const updatedCatalogue: OfficialPyqCatalogue = {
+        ...catalogue,
+        generatedAt: new Date().toISOString(),
+        papers: nextPapers,
+        extractedQuestions: nextQuestions,
+        inventory,
+        summary,
+      };
+      await writeStoredPyqCatalogue(updatedCatalogue);
+      res.json({
+        ok: true,
+        paper: extracted.paper,
+        questions: extracted.questions,
+        error: extracted.error,
+      });
+    } catch (error) {
+      const message =
+        error instanceof Error ? error.message : "Failed to extract official PDF.";
+      res.status(500).json({ error: message });
     }
   });
 

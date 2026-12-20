@@ -403,6 +403,30 @@ export interface QuestionRecord {
   verifiedAt?: string;
   academicYear?: string;
   sectionTag?: string;
+  // P5.7.1 additive official CBSE extraction fields (no schema bump)
+  sourcePageNumber?: number;
+  questionNumber?: string;
+  hasInternalChoice?: boolean;
+  internalChoiceText?: string;
+  examType?: PyqExamType;
+  collectionType?: PyqCollectionType;
+  managedBy?: "official_cbse_sync" | "user";
+  // P5.7.3 additive extraction provenance & review metadata (no schema bump)
+  sourceDocumentName?: string;
+  sourceArchiveUrl?: string;
+  documentFingerprint?: string;
+  extractionMethod?:
+    | "pdf_text_direct"
+    | "pdf_text_from_zip"
+    | "ocr_low_confidence"
+    | "manual_entry";
+  extractionConfidence?: "high" | "medium" | "low";
+  reviewStatus?:
+    | "official_document_retrieved"
+    | "question_extracted"
+    | "extraction_reviewed"
+    | "officially_verified";
+  chapterMappingStatus?: "mapped" | "unmapped_pending_review";
   archived?: boolean;
   bookmarked: boolean;
   createdAt: string;
@@ -610,6 +634,7 @@ export type ActiveTab =
   | "planner"
   | "syllabus"
   | "questions"
+  | "exams"
   | "revisions"
   | "focus"
   | "academic"
@@ -969,6 +994,15 @@ export interface ExamDraftRecord {
   updatedAt: string;
 }
 
+export type PyqExamType = "main_board" | "compartment";
+export type PyqCollectionType = "board_pyq" | "sample_paper";
+export type PyqIngestionStatus =
+  | "official_source_confirmed"
+  | "official_document_retrieved"
+  | "text_extraction_completed"
+  | "text_requires_review"
+  | "unavailable_or_failed";
+
 export interface PyqPaperRecord {
   id: string;
   subjectId: SubjectId;
@@ -976,6 +1010,7 @@ export interface PyqPaperRecord {
   academicYear: string;
   paperSet: string;
   paperCode?: string;
+  paperSeries?: string;
   title: string;
   totalMarks?: number;
   durationMinutes?: number;
@@ -984,8 +1019,84 @@ export interface PyqPaperRecord {
   sourceNote: string;
   verificationStatus: QuestionVerificationStatus;
   verifiedAt?: string;
+  // P5.7.1 additive official CBSE archive fields (no schema bump)
+  examType?: PyqExamType;
+  collectionType?: PyqCollectionType;
+  documentFormat?: "pdf" | "zip";
+  contentLengthBytes?: number;
+  etag?: string;
+  lastModified?: string;
+  fingerprint?: string;
+  retrievedAt?: string;
+  ingestionStatus?: PyqIngestionStatus;
+  extractionNote?: string;
+  extractedQuestionCount?: number;
+  pageCount?: number;
+  managedBy?: "official_cbse_sync" | "user";
+  officialArchivePageUrl?: string;
+  isAvailable?: boolean;
+  // P5.7.3 additive ZIP extraction & audit metadata (no schema bump)
+  archiveEntryName?: string;
+  parentArchivePaperId?: string;
+  extractedSetCount?: number;
+  discoveredPdfCount?: number;
+  skippedEntryNotes?: string[];
+  extractionMethod?:
+    | "pdf_text_direct"
+    | "pdf_text_from_zip"
+    | "mixed_sets"
+    | "none_scanned_ocr_unavailable";
+  extractionConfidence?: "high" | "medium" | "low";
+  reviewStatus?:
+    | "official_document_retrieved"
+    | "question_extracted"
+    | "extraction_reviewed"
+    | "officially_verified";
+  isScannedDocument?: boolean;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface OfficialPyqInventorySlot {
+  subjectId: SubjectId;
+  year: number;
+  mainBoardPaperId?: string;
+  mainBoardStatus: PyqIngestionStatus | "missing";
+  compartmentPaperId?: string;
+  compartmentStatus: PyqIngestionStatus | "missing";
+}
+
+export interface OfficialPyqCatalogue {
+  schema: "study-arc-cbse-pyq-catalogue";
+  version: number;
+  generatedAt: string;
+  lastSuccessfulSyncAt: string | null;
+  generator: "server_sync" | "cli_seed";
+  portalUrls: {
+    questionPapers: string;
+    markingSchemes: string;
+    academicSamplePapers: string[];
+  };
+  targetYears: number[];
+  targetSubjects: SubjectId[];
+  papers: PyqPaperRecord[];
+  extractedQuestions: QuestionRecord[];
+  inventory: OfficialPyqInventorySlot[];
+  summary: {
+    totalBoardPapers: number;
+    mainBoardPapers: number;
+    compartmentPapers: number;
+    samplePapers: number;
+    retrievedCount: number;
+    textExtractedCount: number;
+    requiresReviewCount: number;
+    unavailableCount: number;
+    extractedQuestionCount: number;
+    officialVerifiedPapers: number;
+    missingMainSlots: Array<{ subjectId: SubjectId; year: number }>;
+    missingCompartmentSlots: Array<{ subjectId: SubjectId; year: number }>;
+  };
+  failures: string[];
 }
 
 export type ExamNoticeRelevance = "high" | "medium" | "low" | "general";

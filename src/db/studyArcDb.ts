@@ -94,6 +94,20 @@ export {
 } from "./academic";
 
 export {
+  createPyqPaper,
+  updatePyqPaper,
+  deletePyqPaper,
+  createPyqQuestion,
+  updatePyqQuestion,
+  deletePyqQuestion,
+  syncOfficialPyqCatalogueToDb,
+  upsertSingleOfficialPaperToDb,
+  type PyqPaperInput,
+  type PyqQuestionInput,
+  type OfficialPyqDbSyncResult,
+} from "./pyq";
+
+export {
   resetDatabaseToCleanPlaceholders,
   performCompleteApplicationReset,
   exportBackupData,

@@ -4,13 +4,19 @@ import type { QuestionRecord, QuestionSourceType } from "../../types";
 
 function sourceBadgeLabel(
   source: QuestionSourceType,
-  pyqYear?: string
+  pyqYear?: string,
+  verificationStatus?: QuestionRecord["verificationStatus"]
 ): string {
   switch (source) {
     case "ai_generated":
       return "AI-Generated Practice";
     case "verified_pyq":
-      return pyqYear ? `Verified PYQ (${pyqYear})` : "Verified CBSE PYQ";
+      if (verificationStatus === "official_verified") {
+        return pyqYear ? `Official Verified PYQ (${pyqYear})` : "Official Verified PYQ";
+      }
+      return pyqYear
+        ? `User-Entered PYQ (${pyqYear} · Unverified)`
+        : "User-Entered PYQ (Unverified)";
     case "manual_local":
       return "Local / Manual Practice";
   }
@@ -38,7 +44,11 @@ export const QuestionDisplay: React.FC<QuestionDisplayProps> = ({
         </span>
         <div className="flex items-center gap-2">
           <span className="text-sky-700 dark:text-sky-400">
-            {sourceBadgeLabel(question.sourceType, question.pyqYearLabel)}
+            {sourceBadgeLabel(
+              question.sourceType,
+              question.pyqYearLabel,
+              question.verificationStatus
+            )}
           </span>
           <button
             type="button"

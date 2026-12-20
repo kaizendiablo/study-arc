@@ -6,6 +6,7 @@ import {
   CalendarClock,
   CheckCircle2,
   Clock,
+  FileStack,
   Globe,
   GraduationCap,
   LayoutDashboard,
@@ -75,6 +76,11 @@ const SyllabusView = React.lazy(() =>
 const QuestionForgeView = React.lazy(() =>
   import("./components/QuestionForgeView").then((m) => ({
     default: m.QuestionForgeView,
+  }))
+);
+const ExamCentreView = React.lazy(() =>
+  import("./components/ExamCentreView").then((m) => ({
+    default: m.ExamCentreView,
   }))
 );
 const RevisionsView = React.lazy(() =>
@@ -680,6 +686,7 @@ export function App() {
     { id: "planner", label: "Planner", icon: ListChecks },
     { id: "syllabus", label: "Syllabus", icon: BookOpen },
     { id: "questions", label: "Question Forge", icon: Sparkles },
+    { id: "exams", label: "Exam Centre", icon: FileStack },
     { id: "revisions", label: "Revisions", icon: CalendarClock },
     { id: "focus", label: "Focus Timer", icon: Clock },
     { id: "academic", label: "Academic Level", icon: GraduationCap },
@@ -1085,6 +1092,16 @@ export function App() {
                     assessmentResults={assessmentResults}
                     mistakes={mistakes}
                     launchContext={questionLaunchContext}
+                  />
+                </LazyViewContainer>
+              ) : null}
+
+              {activeTab === "exams" ? (
+                <LazyViewContainer viewName="Exam Centre">
+                  <ExamCentreView
+                    subjects={subjects}
+                    chapters={chapters}
+                    assessmentResults={assessmentResults}
                   />
                 </LazyViewContainer>
               ) : null}
