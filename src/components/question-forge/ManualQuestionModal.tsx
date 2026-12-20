@@ -172,29 +172,44 @@ export const ManualQuestionModal: React.FC<ManualQuestionModalProps> = ({
             />
           </div>
           <div>
-            <label className="block text-xs font-medium mb-1">
-              {mSourceType === "verified_pyq" ? "CBSE Paper Year" : "Marks"}
+            <label
+              htmlFor="manual-question-marks"
+              className="block text-xs font-medium mb-1"
+            >
+              Marks
             </label>
-            {mSourceType === "verified_pyq" ? (
-              <input
-                type="text"
-                value={mPyqYear}
-                onChange={(e) => setMPyqYear(e.target.value)}
-                placeholder="e.g., CBSE 2024 Set-1"
-                className="w-full px-3 py-2 text-xs bg-slate-50 dark:bg-[#080D1B] border border-slate-200 dark:border-slate-800 rounded-lg"
-              />
-            ) : (
-              <input
-                type="number"
-                min={1}
-                max={8}
-                value={mMarks}
-                onChange={(e) => setMMarks(Number(e.target.value) || 1)}
-                className="w-full px-3 py-2 text-xs font-mono bg-slate-50 dark:bg-[#080D1B] border border-slate-200 dark:border-slate-800 rounded-lg"
-              />
-            )}
+            <input
+              id="manual-question-marks"
+              type="number"
+              min={1}
+              max={10}
+              value={mMarks}
+              onChange={(e) =>
+                setMMarks(Math.max(1, Math.min(10, Number(e.target.value) || 1)))
+              }
+              className="w-full px-3 py-2 text-xs font-mono bg-slate-50 dark:bg-[#080D1B] border border-slate-200 dark:border-slate-800 rounded-lg"
+            />
           </div>
         </div>
+
+        {mSourceType === "verified_pyq" ? (
+          <div>
+            <label
+              htmlFor="manual-question-pyq-year"
+              className="block text-xs font-medium mb-1"
+            >
+              CBSE Paper Year / Set
+            </label>
+            <input
+              id="manual-question-pyq-year"
+              type="text"
+              value={mPyqYear}
+              onChange={(e) => setMPyqYear(e.target.value)}
+              placeholder="e.g., CBSE 2024 Set-1"
+              className="w-full px-3 py-2 text-xs bg-slate-50 dark:bg-[#080D1B] border border-slate-200 dark:border-slate-800 rounded-lg"
+            />
+          </div>
+        ) : null}
 
         <div>
           <label className="block text-xs font-medium mb-1">

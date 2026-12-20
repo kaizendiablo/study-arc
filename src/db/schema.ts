@@ -12,12 +12,16 @@ import type {
   CurriculumMetaRecord,
   CurriculumUpdateHistoryRecord,
   DailyAvailabilityRecord,
+  ExamBlueprintRecord,
+  ExamDraftRecord,
   ExamEventRecord,
+  ExamNoticeRecord,
   MissionRecord,
   MistakeRecord,
   PracticeLogRecord,
   PrerequisiteUnlockRecord,
   ProgressRecord,
+  PyqPaperRecord,
   QuestionAttemptRecord,
   QuestionRecord,
   RevisionItemRecord,
@@ -52,6 +56,9 @@ import {
   type SessionIntegrityAudit,
 } from "./helpers";
 
+export const CURRENT_SCHEMA_VERSION = 8;
+export const CURRENT_BACKUP_VERSION = 8;
+
 export class StudyArcDatabase extends Dexie {
   subjects!: Table<SubjectRecord, SubjectId>;
   chapters!: Table<ChapterRecord, string>;
@@ -84,6 +91,11 @@ export class StudyArcDatabase extends Dexie {
   // P5 Amendment Personal Availability & Commitment Manager tables
   dailyAvailability!: Table<DailyAvailabilityRecord, string>;
   weeklyAvailability!: Table<WeeklyAvailabilityProfileRecord, string>;
+  // Phase 5.0 Examination Intelligence foundation tables
+  examBlueprints!: Table<ExamBlueprintRecord, string>;
+  examDrafts!: Table<ExamDraftRecord, string>;
+  pyqPapers!: Table<PyqPaperRecord, string>;
+  examNotices!: Table<ExamNoticeRecord, string>;
 
   constructor(dbName = "study_arc_db") {
     super(dbName);
@@ -368,6 +380,52 @@ export class StudyArcDatabase extends Dexie {
             p.schemaVersion = 7;
           });
       });
+
+    this.version(8)
+      .stores({
+        subjects: "&id, code, academicYear, order",
+        chapters: "&id, subjectId, status, academicYear, order, canonicalKey, archived",
+        missions: "&id, chapterId, subjectId, key, completed",
+        studySessions: "&id, subjectId, chapterId, completedAt",
+        progress: "&id",
+        studyTasks: "&id, subjectId, chapterId, plannedDate, status, priority",
+        revisionItems: "&id, subjectId, chapterId, nextDueDate, status",
+        xpTransactions: "&id, &sourceKey, sourceType, createdAt",
+        practiceLogs: "&id, subjectId, chapterId, recordedAt",
+        studentProfile: "&id",
+        progressionPolicy: "&id",
+        academicProgressionHistory: "&id, toLevel, achievedAt",
+        exams: "&id, subjectId, examDate, createdAt",
+        chapterDependencies: "&id, chapterId, prerequisiteChapterId, verified, updatedAt",
+        prerequisiteUnlocks: "&id, chapterId, prerequisiteChapterId, method, unlockedAt",
+        questions: "&id, subjectId, chapterId, topic, category, difficulty, sourceType, bookmarked, createdAt",
+        questionAttempts: "&id, questionId, subjectId, chapterId, assessmentId, isCorrect, attemptedAt",
+        assessments: "&id, mode, subjectId, chapterId, targetLevel, prerequisiteChapterId, createdAt",
+        assessmentResults: "&id, assessmentId, mode, subjectId, chapterId, targetLevel, passed, completedAt",
+        mistakes: "&id, subjectId, chapterId, questionId, category, corrected, createdAt",
+        scheduleRecommendations: "&id, status, createdAt",
+        curriculumMeta: "&id",
+        curriculumSources: "&sourceId, subjectId, status",
+        curriculumPendingUpdates: "&id, subjectId, category, status, detectedAt",
+        curriculumUpdateHistory: "&id, manifestVersion, changeId, subjectId, status, recordedAt",
+        chapterIdMappings: "&id, subjectId, oldChapterId, newChapterId, canonicalKey, mappedAt",
+        dailyAvailability: "&date, dayType, isOverride, updatedAt",
+        weeklyAvailability: "&id",
+        examBlueprints: "&id, kind, subjectId, status, scheduledDate, createdAt",
+        examDrafts: "&assessmentId, updatedAt",
+        pyqPapers: "&id, subjectId, year, paperSet, verificationStatus, academicYear",
+        examNotices: "&id, sourceId, relevance, verificationStatus, publishedDate, fetchedAt",
+      })
+      .upgrade(async (tx) => {
+        // Purely additive upgrade: preserve all v7 user data, XP, progression,
+        // availability, assessments, questions, and curriculum untouched.
+        await tx
+          .table<ProgressRecord>("progress")
+          .toCollection()
+          .modify((p) => {
+            p.schemaVersion = 8;
+          });
+      });
   }
 }
 
@@ -391,6 +449,9 @@ export const CLEARED_USER_STORE_NAMES = [
   "curriculumUpdateHistory",
   "chapterIdMappings",
   "dailyAvailability",
+  "examBlueprints",
+  "examDrafts",
+  "pyqPapers",
 ] as const;
 
 export const ALL_STUDY_ARC_STORE_NAMES = [
@@ -422,7 +483,22 @@ export const ALL_STUDY_ARC_STORE_NAMES = [
   "chapterIdMappings",
   "dailyAvailability",
   "weeklyAvailability",
+  "examBlueprints",
+  "examDrafts",
+  "pyqPapers",
+  "examNotices",
 ] as const;
+
+export type StudyArcStoreName = (typeof ALL_STUDY_ARC_STORE_NAMES)[number];
+export type ClearedUserStoreName = (typeof CLEARED_USER_STORE_NAMES)[number];
+
+export const BACKUP_SINGLETON_KEYS: Partial<Record<StudyArcStoreName, string>> = {
+  progress: "main",
+  studentProfile: "main",
+  progressionPolicy: "default",
+  curriculumMeta: "main",
+  weeklyAvailability: "main",
+};
 
 export async function reconcileStudySessionsInDb(
   targetDb: StudyArcDatabase = db

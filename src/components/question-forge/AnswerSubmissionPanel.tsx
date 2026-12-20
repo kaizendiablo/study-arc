@@ -14,6 +14,7 @@ interface AnswerSubmissionPanelProps {
   answers: DraftAnswerMap;
   isSubmitting: boolean;
   onChangeAnswers: React.Dispatch<React.SetStateAction<DraftAnswerMap>>;
+  onQuestionInteract?: (questionId: string) => void;
   onSubmit: () => void;
 }
 
@@ -23,6 +24,7 @@ export const AnswerSubmissionPanel: React.FC<AnswerSubmissionPanelProps> = ({
   answers,
   isSubmitting,
   onChangeAnswers,
+  onQuestionInteract,
   onSubmit,
 }) => {
   return (
@@ -35,6 +37,8 @@ export const AnswerSubmissionPanel: React.FC<AnswerSubmissionPanelProps> = ({
         return (
           <div
             key={q.id}
+            onPointerDown={() => onQuestionInteract?.(q.id)}
+            onFocus={() => onQuestionInteract?.(q.id)}
             className="p-4 rounded-xl bg-slate-50/90 dark:bg-[#080D1B]/85 border border-slate-200/80 dark:border-slate-800 space-y-3"
           >
             <QuestionDisplay
@@ -65,15 +69,16 @@ export const AnswerSubmissionPanel: React.FC<AnswerSubmissionPanelProps> = ({
                       type="radio"
                       name={`qf-${q.id}`}
                       checked={draft.selectedOptionIndex === optIdx}
-                      onChange={() =>
+                      onChange={() => {
+                        onQuestionInteract?.(q.id);
                         onChangeAnswers((prev) => ({
                           ...prev,
                           [q.id]: {
                             ...prev[q.id],
                             selectedOptionIndex: optIdx,
                           },
-                        }))
-                      }
+                        }));
+                      }}
                       className="mt-0.5 accent-sky-600"
                     />
                     <span>{opt}</span>
@@ -84,15 +89,16 @@ export const AnswerSubmissionPanel: React.FC<AnswerSubmissionPanelProps> = ({
               <textarea
                 rows={4}
                 value={draft.studentAnswer ?? ""}
-                onChange={(e) =>
+                onChange={(e) => {
+                  onQuestionInteract?.(q.id);
                   onChangeAnswers((prev) => ({
                     ...prev,
                     [q.id]: {
                       ...prev[q.id],
                       studentAnswer: e.target.value,
                     },
-                  }))
-                }
+                  }));
+                }}
                 placeholder="Write steps, formulas, or code cleanly..."
                 className="w-full px-3 py-2 text-xs bg-white dark:bg-[#0D1426] border border-slate-200 dark:border-slate-800 rounded-lg text-slate-900 dark:text-slate-100 focus:outline-none focus:border-sky-500"
               />

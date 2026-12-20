@@ -25,6 +25,7 @@ import {
   reconcileStudySessions,
 } from "./helpers";
 import {
+  CURRENT_SCHEMA_VERSION,
   db,
   reconcileStudySessionsInDb,
   type StudyArcDatabase,
@@ -65,10 +66,10 @@ export function initializeStudyDatabase(targetDb: StudyArcDatabase = db): Promis
         ]);
       if (!prog) {
         await targetDb.progress.put(createEmptyProgressRecord());
-      } else if ((prog.schemaVersion ?? 0) < 7) {
+      } else if ((prog.schemaVersion ?? 0) < CURRENT_SCHEMA_VERSION) {
         await targetDb.progress.put({
           ...prog,
-          schemaVersion: 7,
+          schemaVersion: CURRENT_SCHEMA_VERSION,
           longestStreakDays: prog.longestStreakDays ?? prog.streakDays ?? 0,
           updatedAt: new Date().toISOString(),
         });
@@ -163,7 +164,7 @@ export function initializeStudyDatabase(targetDb: StudyArcDatabase = db): Promis
           streakDays: Math.max(0, Number(legacyData.streakDays) || 0),
           longestStreakDays: Math.max(0, Number(legacyData.streakDays) || 0),
           lastStudyDate: legacyData.lastStudyDate ?? null,
-          schemaVersion: 7,
+          schemaVersion: CURRENT_SCHEMA_VERSION,
           activities: Array.isArray(legacyData.activities) ? legacyData.activities.slice(0, 40) : [],
           updatedAt: new Date().toISOString(),
         }

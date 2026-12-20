@@ -11,6 +11,7 @@ import type {
   ChapterReferenceStatus,
   ChapterStatus,
   CurriculumMetaRecord,
+  ExamNoticeRecord,
   MissionKey,
   MissionRecord,
   PracticeLogRecord,
@@ -49,6 +50,7 @@ import {
 } from "../curriculum/manifestClient";
 import { createDefaultWeeklyAvailabilityProfile } from "../planner/availabilityEngine";
 import { STARTER_LOCAL_QUESTIONS } from "../questions/questionRepository";
+import { enforceQuestionProvenance } from "./academic";
 import { clearDbInitLock, waitForActiveDbInit } from "./bootstrap";
 import {
   createEmptyProgressRecord,
@@ -62,7 +64,10 @@ import {
   VALID_TASK_PRIORITIES,
 } from "./helpers";
 import {
+  ALL_STUDY_ARC_STORE_NAMES,
   CLEARED_USER_STORE_NAMES,
+  CURRENT_BACKUP_VERSION,
+  CURRENT_SCHEMA_VERSION,
   db,
   type StudyArcDatabase,
 } from "./schema";
@@ -99,43 +104,16 @@ export async function resetDatabaseToCleanPlaceholders(
 
     await targetDb.transaction(
       "rw",
-      [
-        targetDb.subjects,
-        targetDb.chapters,
-        targetDb.missions,
-        targetDb.studySessions,
-        targetDb.progress,
-        targetDb.studyTasks,
-        targetDb.revisionItems,
-        targetDb.xpTransactions,
-        targetDb.practiceLogs,
-        targetDb.studentProfile,
-        targetDb.progressionPolicy,
-        targetDb.academicProgressionHistory,
-        targetDb.exams,
-        targetDb.chapterDependencies,
-        targetDb.prerequisiteUnlocks,
-        targetDb.questions,
-        targetDb.questionAttempts,
-        targetDb.assessments,
-        targetDb.assessmentResults,
-        targetDb.mistakes,
-        targetDb.scheduleRecommendations,
-        targetDb.curriculumMeta,
-        targetDb.curriculumSources,
-        targetDb.curriculumPendingUpdates,
-        targetDb.curriculumUpdateHistory,
-        targetDb.chapterIdMappings,
-        targetDb.dailyAvailability,
-        targetDb.weeklyAvailability,
-      ],
+      ALL_STUDY_ARC_STORE_NAMES.map((storeName) => targetDb.table(storeName)),
       async () => {
-        // Read official verified CBSE curriculum BEFORE clearing so we preserve it cleanly.
-        const [existingChapters, existingMeta, existingSources] = await Promise.all([
-          targetDb.chapters.toArray(),
-          targetDb.curriculumMeta.get("main"),
-          targetDb.curriculumSources.toArray(),
-        ]);
+        // Read official verified CBSE curriculum & notices BEFORE clearing so we preserve them cleanly.
+        const [existingChapters, existingMeta, existingSources, existingNotices] =
+          await Promise.all([
+            targetDb.chapters.toArray(),
+            targetDb.curriculumMeta.get("main"),
+            targetDb.curriculumSources.toArray(),
+            targetDb.examNotices.toArray(),
+          ]);
 
         const officialChapters = existingChapters.filter(
           (ch) =>
@@ -203,47 +181,30 @@ export async function resetDatabaseToCleanPlaceholders(
               }))
             : createInitialSourceFetchStates();
 
+        const restoredNotices: ExamNoticeRecord[] = existingNotices
+          .filter((n) => n.verificationStatus === "official_verified")
+          .map((n) => ({
+            ...n,
+            isRead: false,
+            dismissed: false,
+          }));
+
         const emptyProgress: ProgressRecord = {
           ...createEmptyProgressRecord(),
           xp: 0,
           streakDays: 0,
           longestStreakDays: 0,
           lastStudyDate: null,
-          schemaVersion: 7,
+          schemaVersion: CURRENT_SCHEMA_VERSION,
           activities: [],
           updatedAt: restoredAt,
         };
 
-        await Promise.all([
-          targetDb.subjects.clear(),
-          targetDb.chapters.clear(),
-          targetDb.missions.clear(),
-          targetDb.studySessions.clear(),
-          targetDb.progress.clear(),
-          targetDb.studyTasks.clear(),
-          targetDb.revisionItems.clear(),
-          targetDb.xpTransactions.clear(),
-          targetDb.practiceLogs.clear(),
-          targetDb.studentProfile.clear(),
-          targetDb.progressionPolicy.clear(),
-          targetDb.academicProgressionHistory.clear(),
-          targetDb.exams.clear(),
-          targetDb.chapterDependencies.clear(),
-          targetDb.prerequisiteUnlocks.clear(),
-          targetDb.questions.clear(),
-          targetDb.questionAttempts.clear(),
-          targetDb.assessments.clear(),
-          targetDb.assessmentResults.clear(),
-          targetDb.mistakes.clear(),
-          targetDb.scheduleRecommendations.clear(),
-          targetDb.curriculumMeta.clear(),
-          targetDb.curriculumSources.clear(),
-          targetDb.curriculumPendingUpdates.clear(),
-          targetDb.curriculumUpdateHistory.clear(),
-          targetDb.chapterIdMappings.clear(),
-          targetDb.dailyAvailability.clear(),
-          targetDb.weeklyAvailability.clear(),
-        ]);
+        await Promise.all(
+          ALL_STUDY_ARC_STORE_NAMES.map((storeName) =>
+            targetDb.table(storeName).clear()
+          )
+        );
 
         await targetDb.subjects.bulkPut(SUBJECTS);
         await targetDb.chapters.bulkPut(restoredChapters);
@@ -260,9 +221,12 @@ export async function resetDatabaseToCleanPlaceholders(
         await targetDb.curriculumMeta.put(restoredMeta);
         await targetDb.curriculumSources.bulkPut(restoredSources);
         await targetDb.weeklyAvailability.put(createDefaultWeeklyAvailabilityProfile());
+        if (restoredNotices.length > 0) {
+          await targetDb.examNotices.bulkPut(restoredNotices);
+        }
 
         // Atomic post-reset verification inside the same transaction.
-        // Throwing here rolls back all 28 tables so partial resets can never commit.
+        // Throwing here rolls back all stores so partial resets can never commit.
         const userStoreChecks = await Promise.all(
           CLEARED_USER_STORE_NAMES.map(async (storeName) => ({
             storeName,
@@ -283,6 +247,7 @@ export async function resetDatabaseToCleanPlaceholders(
           completedMissionsCount,
           dirtyChaptersCount,
           bookmarkedQuestionsCount,
+          dirtyNoticesCount,
         ] = await Promise.all([
           targetDb.progress.get("main"),
           targetDb.missions.filter((m) => m.completed).count(),
@@ -295,6 +260,14 @@ export async function resetDatabaseToCleanPlaceholders(
             )
             .count(),
           targetDb.questions.filter((q) => Boolean(q.bookmarked)).count(),
+          targetDb.examNotices
+            .filter(
+              (n) =>
+                n.verificationStatus !== "official_verified" ||
+                n.isRead ||
+                n.dismissed
+            )
+            .count(),
         ]);
 
         if (
@@ -323,6 +296,11 @@ export async function resetDatabaseToCleanPlaceholders(
         if (bookmarkedQuestionsCount > 0) {
           throw new Error(
             `Reset verification failed: ${bookmarkedQuestionsCount} bookmarked questions remained.`
+          );
+        }
+        if (dirtyNoticesCount > 0) {
+          throw new Error(
+            `Reset verification failed: ${dirtyNoticesCount} unverified or read notices remained.`
           );
         }
       }
@@ -387,6 +365,10 @@ export async function exportBackupData(
     chapterIdMappings,
     dailyAvailability,
     weeklyAvailability,
+    examBlueprints,
+    examDrafts,
+    pyqPapers,
+    examNotices,
   ] = await Promise.all([
     targetDb.subjects.orderBy("order").toArray(),
     targetDb.chapters.toArray(),
@@ -416,13 +398,17 @@ export async function exportBackupData(
     targetDb.chapterIdMappings.toArray(),
     targetDb.dailyAvailability.toArray(),
     targetDb.weeklyAvailability.get("main"),
+    targetDb.examBlueprints.toArray(),
+    targetDb.examDrafts.toArray(),
+    targetDb.pyqPapers.toArray(),
+    targetDb.examNotices.toArray(),
   ]);
 
   const reconciledSessions = reconcileStudySessions(chapters, studySessions);
 
   return {
     schema: "study-arc-backup",
-    version: 7,
+    version: CURRENT_BACKUP_VERSION,
     academicYear: curriculumMeta?.academicYear || ACADEMIC_YEAR,
     exportedAt: new Date().toISOString(),
     preferences,
@@ -455,6 +441,10 @@ export async function exportBackupData(
       chapterIdMappings,
       dailyAvailability,
       weeklyAvailability: weeklyAvailability ?? null,
+      examBlueprints,
+      examDrafts,
+      pyqPapers,
+      examNotices,
     },
   };
 }
@@ -472,7 +462,12 @@ export function validateBackupPayload(
       error: "Invalid backup schema. Expected 'study-arc-backup'.",
     };
   }
-  if (typeof obj.version !== "number" || obj.version < 1 || obj.version > 7) {
+  if (
+    typeof obj.version !== "number" ||
+    !Number.isInteger(obj.version) ||
+    obj.version < 1 ||
+    obj.version > CURRENT_BACKUP_VERSION
+  ) {
     return {
       valid: false,
       error: "Unsupported backup version.",
@@ -689,10 +684,64 @@ export function validateBackupPayload(
     "curriculumUpdateHistory",
     "chapterIdMappings",
     "dailyAvailability",
+    "examBlueprints",
+    "examDrafts",
+    "pyqPapers",
+    "examNotices",
   ] as const;
   for (const field of optionalArrayFields) {
     if (data[field] !== undefined && !Array.isArray(data[field])) {
       return { valid: false, error: `Backup ${field} must be an array.` };
+    }
+  }
+
+  if (Array.isArray(data.examBlueprints)) {
+    for (const bp of data.examBlueprints) {
+      if (!bp || typeof bp !== "object" || typeof (bp as Record<string, unknown>).id !== "string") {
+        return { valid: false, error: "Backup contains an invalid exam blueprint record." };
+      }
+    }
+  }
+  if (Array.isArray(data.examDrafts)) {
+    for (const draft of data.examDrafts) {
+      const d = draft as Record<string, unknown>;
+      if (
+        !draft ||
+        typeof draft !== "object" ||
+        typeof d.assessmentId !== "string" ||
+        !d.answers ||
+        typeof d.answers !== "object"
+      ) {
+        return { valid: false, error: "Backup contains an invalid exam draft record." };
+      }
+    }
+  }
+  if (Array.isArray(data.pyqPapers)) {
+    for (const paper of data.pyqPapers) {
+      const p = paper as Record<string, unknown>;
+      if (
+        !paper ||
+        typeof paper !== "object" ||
+        typeof p.id !== "string" ||
+        !isValidSubjectId(String(p.subjectId)) ||
+        typeof p.year !== "number" ||
+        !Number.isFinite(p.year)
+      ) {
+        return { valid: false, error: "Backup contains an invalid PYQ paper record." };
+      }
+    }
+  }
+  if (Array.isArray(data.examNotices)) {
+    for (const notice of data.examNotices) {
+      const n = notice as Record<string, unknown>;
+      if (
+        !notice ||
+        typeof notice !== "object" ||
+        typeof n.id !== "string" ||
+        typeof n.url !== "string"
+      ) {
+        return { valid: false, error: "Backup contains an invalid exam notice record." };
+      }
     }
   }
 
@@ -764,7 +813,7 @@ export async function importBackupData(
   const normalizedProgress: ProgressRecord = {
     ...backup.data.progress,
     id: "main",
-    schemaVersion: 7,
+    schemaVersion: CURRENT_SCHEMA_VERSION,
     streakDays:
       reconciledSessions.length > 0
         ? streakComputed.currentStreak
@@ -804,7 +853,7 @@ export async function importBackupData(
     backup.data.progressionPolicy ?? createDefaultProgressionPolicy();
   const restoredQuestions: QuestionRecord[] =
     backup.data.questions && backup.data.questions.length > 0
-      ? backup.data.questions
+      ? backup.data.questions.map((q) => enforceQuestionProvenance(q))
       : STARTER_LOCAL_QUESTIONS;
   const restoredDeps: ChapterDependencyRecord[] = (
     backup.data.chapterDependencies ?? []
@@ -825,67 +874,13 @@ export async function importBackupData(
 
   await targetDb.transaction(
     "rw",
-    [
-      targetDb.subjects,
-      targetDb.chapters,
-      targetDb.missions,
-      targetDb.studySessions,
-      targetDb.progress,
-      targetDb.studyTasks,
-      targetDb.revisionItems,
-      targetDb.xpTransactions,
-      targetDb.practiceLogs,
-      targetDb.studentProfile,
-      targetDb.progressionPolicy,
-      targetDb.academicProgressionHistory,
-      targetDb.exams,
-      targetDb.chapterDependencies,
-      targetDb.prerequisiteUnlocks,
-      targetDb.questions,
-      targetDb.questionAttempts,
-      targetDb.assessments,
-      targetDb.assessmentResults,
-      targetDb.mistakes,
-      targetDb.scheduleRecommendations,
-      targetDb.curriculumMeta,
-      targetDb.curriculumSources,
-      targetDb.curriculumPendingUpdates,
-      targetDb.curriculumUpdateHistory,
-      targetDb.chapterIdMappings,
-      targetDb.dailyAvailability,
-      targetDb.weeklyAvailability,
-    ],
+    ALL_STUDY_ARC_STORE_NAMES.map((storeName) => targetDb.table(storeName)),
     async () => {
-      await Promise.all([
-        targetDb.subjects.clear(),
-        targetDb.chapters.clear(),
-        targetDb.missions.clear(),
-        targetDb.studySessions.clear(),
-        targetDb.progress.clear(),
-        targetDb.studyTasks.clear(),
-        targetDb.revisionItems.clear(),
-        targetDb.xpTransactions.clear(),
-        targetDb.practiceLogs.clear(),
-        targetDb.studentProfile.clear(),
-        targetDb.progressionPolicy.clear(),
-        targetDb.academicProgressionHistory.clear(),
-        targetDb.exams.clear(),
-        targetDb.chapterDependencies.clear(),
-        targetDb.prerequisiteUnlocks.clear(),
-        targetDb.questions.clear(),
-        targetDb.questionAttempts.clear(),
-        targetDb.assessments.clear(),
-        targetDb.assessmentResults.clear(),
-        targetDb.mistakes.clear(),
-        targetDb.scheduleRecommendations.clear(),
-        targetDb.curriculumMeta.clear(),
-        targetDb.curriculumSources.clear(),
-        targetDb.curriculumPendingUpdates.clear(),
-        targetDb.curriculumUpdateHistory.clear(),
-        targetDb.chapterIdMappings.clear(),
-        targetDb.dailyAvailability.clear(),
-        targetDb.weeklyAvailability.clear(),
-      ]);
+      await Promise.all(
+        ALL_STUDY_ARC_STORE_NAMES.map((storeName) =>
+          targetDb.table(storeName).clear()
+        )
+      );
 
       await targetDb.subjects.bulkPut(normalizedSubjects);
       if (normalizedChapters.length > 0) {
@@ -972,6 +967,18 @@ export async function importBackupData(
       await targetDb.weeklyAvailability.put(
         backup.data.weeklyAvailability ?? createDefaultWeeklyAvailabilityProfile()
       );
+      if ((backup.data.examBlueprints?.length ?? 0) > 0) {
+        await targetDb.examBlueprints.bulkPut(backup.data.examBlueprints!);
+      }
+      if ((backup.data.examDrafts?.length ?? 0) > 0) {
+        await targetDb.examDrafts.bulkPut(backup.data.examDrafts!);
+      }
+      if ((backup.data.pyqPapers?.length ?? 0) > 0) {
+        await targetDb.pyqPapers.bulkPut(backup.data.pyqPapers!);
+      }
+      if ((backup.data.examNotices?.length ?? 0) > 0) {
+        await targetDb.examNotices.bulkPut(backup.data.examNotices!);
+      }
     }
   );
 

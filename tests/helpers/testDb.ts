@@ -88,7 +88,7 @@ export function buildTestSnapshot(params?: {
     streakDays: 3,
     longestStreakDays: 5,
     lastStudyDate: "2026-12-17",
-    schemaVersion: 7,
+    schemaVersion: 8,
     activities: [],
     updatedAt: new Date().toISOString(),
   };

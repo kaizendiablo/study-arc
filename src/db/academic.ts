@@ -16,6 +16,7 @@ import type {
   QuestionCategory,
   QuestionDifficulty,
   QuestionRecord,
+  QuestionVerificationStatus,
   RevisionItemRecord,
   StudentProfileRecord,
   SubjectId,
@@ -443,12 +444,90 @@ export async function recordPrerequisiteUnlock(
   return { unlock, xpAwarded };
 }
 
+function extractExplicitFourDigitYear(label?: string): number | undefined {
+  if (!label) return undefined;
+  const match = label.match(/\b(20\d{2})\b/);
+  if (!match) return undefined;
+  const yr = Number(match[1]);
+  return Number.isInteger(yr) && yr >= 2000 && yr <= 2099 ? yr : undefined;
+}
+
+/**
+ * Guarantees that AI-generated questions can NEVER carry verified PYQ metadata
+ * or verification status, and normalizes marks safely into [1, 10].
+ */
+export function enforceQuestionProvenance(
+  question: QuestionRecord,
+  existingRecord?: QuestionRecord
+): QuestionRecord {
+  const safeMarks = Math.max(1, Math.min(10, Math.round(question.marks || 1)));
+  // Once stored as AI-generated, a question ID may never be promoted to verified_pyq.
+  const lockedAsAi =
+    question.sourceType === "ai_generated" ||
+    existingRecord?.sourceType === "ai_generated";
+
+  if (lockedAsAi) {
+    const clean: QuestionRecord = {
+      ...question,
+      marks: safeMarks,
+      sourceType: "ai_generated",
+      sourceNote:
+        question.sourceNote?.trim() ||
+        "AI-Generated Practice Question (Not an official CBSE question or PYQ)",
+      pyqYearLabel: undefined,
+      pyqYear: undefined,
+      pyqSetLabel: undefined,
+      pyqPaperCode: undefined,
+      pyqPaperId: undefined,
+      sourceUrl: undefined,
+      verifiedAt: undefined,
+      verificationStatus: undefined,
+    };
+    return clean;
+  }
+
+  if (question.sourceType === "verified_pyq") {
+    const parsedYear =
+      typeof question.pyqYear === "number" &&
+      Number.isInteger(question.pyqYear) &&
+      question.pyqYear >= 2000 &&
+      question.pyqYear <= 2099
+        ? question.pyqYear
+        : extractExplicitFourDigitYear(question.pyqYearLabel);
+    return {
+      ...question,
+      marks: safeMarks,
+      sourceType: "verified_pyq",
+      pyqYear: parsedYear,
+      verificationStatus: question.verificationStatus ?? "user_entered",
+    };
+  }
+
+  return {
+    ...question,
+    marks: safeMarks,
+    sourceType: "manual_local",
+    pyqYearLabel: undefined,
+    pyqYear: undefined,
+    pyqSetLabel: undefined,
+    pyqPaperCode: undefined,
+    pyqPaperId: undefined,
+    verifiedAt: undefined,
+  };
+}
+
 export async function saveQuestionsToBank(
   questions: QuestionRecord[],
   targetDb: StudyArcDatabase = db
 ): Promise<void> {
   if (questions.length === 0) return;
-  await targetDb.questions.bulkPut(questions);
+  await targetDb.transaction("rw", [targetDb.questions], async () => {
+    const existing = await targetDb.questions.bulkGet(questions.map((q) => q.id));
+    const sanitized = questions.map((q, idx) =>
+      enforceQuestionProvenance(q, existing[idx])
+    );
+    await targetDb.questions.bulkPut(sanitized);
+  });
 }
 
 export async function createManualQuestion(
@@ -470,12 +549,18 @@ export async function createManualQuestion(
     sourceType?: QuestionRecord["sourceType"];
     sourceNote?: string;
     pyqYearLabel?: string;
+    pyqYear?: number;
+    pyqSetLabel?: string;
+    pyqPaperCode?: string;
+    pyqPaperId?: string;
+    verificationStatus?: QuestionVerificationStatus;
   },
   targetDb: StudyArcDatabase = db
 ): Promise<QuestionRecord> {
   const now = new Date().toISOString();
+  // Manual creation never allows self-granting official_verified or passing ai_generated as PYQ.
   const isVerifiedPyq = input.sourceType === "verified_pyq";
-  const record: QuestionRecord = {
+  const rawRecord: QuestionRecord = {
     id: nextUniqueTxId("q-manual"),
     subjectId: input.subjectId,
     chapterId: input.chapterId,
@@ -505,11 +590,17 @@ export async function createManualQuestion(
     sourceNote: isVerifiedPyq
       ? input.sourceNote?.trim() || "User-entered CBSE PYQ"
       : input.sourceNote?.trim() || "Manual Question Bank Entry",
-    pyqYearLabel: isVerifiedPyq ? input.pyqYearLabel?.trim() : undefined,
+    pyqYearLabel: isVerifiedPyq ? input.pyqYearLabel?.trim() || undefined : undefined,
+    pyqYear: isVerifiedPyq ? input.pyqYear : undefined,
+    pyqSetLabel: isVerifiedPyq ? input.pyqSetLabel?.trim() || undefined : undefined,
+    pyqPaperCode: isVerifiedPyq ? input.pyqPaperCode?.trim() || undefined : undefined,
+    pyqPaperId: isVerifiedPyq ? input.pyqPaperId : undefined,
+    verificationStatus: isVerifiedPyq ? "user_entered" : undefined,
     bookmarked: false,
     createdAt: now,
     updatedAt: now,
   };
+  const record = enforceQuestionProvenance(rawRecord);
   await targetDb.questions.put(record);
   return record;
 }
@@ -531,19 +622,105 @@ export async function toggleQuestionBookmark(
   });
 }
 
+export interface AssessmentEligibilityDecision {
+  xpEligible: boolean;
+  countsForProgression: boolean;
+  countsForReadiness: boolean;
+  xpReason: string;
+}
+
+const EXAM_ONLY_MODES = new Set<AssessmentRecord["mode"]>([
+  "weekly_test",
+  "board_mock",
+  "pyq_paper",
+]);
+
+/**
+ * Explicitly decouples assessment/exam recording from RPG XP and academic progression.
+ * - Retakes (`retakeOfAssessmentId` set) preserve independent historical results but earn 0 practice XP.
+ * - Future exam modes (`weekly_test`, `board_mock`, `pyq_paper`) default to `xpEligible: false` and `countsForProgression: false` unless explicitly opted in.
+ * - Existing practice, diagnostic, and level assessment modes retain their exact P4 XP rules.
+ */
+export function resolveAssessmentEligibility(
+  assessment: Pick<
+    AssessmentRecord,
+    | "mode"
+    | "retakeOfAssessmentId"
+    | "xpEligible"
+    | "countsForProgression"
+    | "countsForReadiness"
+  >,
+  options?: {
+    alreadyRewardedAssessment?: boolean;
+    hasPriorSameResult?: boolean;
+  }
+): AssessmentEligibilityDecision {
+  const isExamMode = EXAM_ONLY_MODES.has(assessment.mode);
+  const isRetake = Boolean(assessment.retakeOfAssessmentId);
+
+  const countsForProgression =
+    assessment.countsForProgression ?? !isExamMode;
+  const countsForReadiness = assessment.countsForReadiness ?? true;
+
+  if (assessment.xpEligible === false) {
+    return {
+      xpEligible: false,
+      countsForProgression,
+      countsForReadiness,
+      xpReason: "xp_disabled_by_policy",
+    };
+  }
+  if (isRetake) {
+    return {
+      xpEligible: false,
+      countsForProgression,
+      countsForReadiness,
+      xpReason: "retake_no_duplicate_xp",
+    };
+  }
+  if (options?.alreadyRewardedAssessment || options?.hasPriorSameResult) {
+    return {
+      xpEligible: false,
+      countsForProgression,
+      countsForReadiness,
+      xpReason: "already_rewarded",
+    };
+  }
+  if (isExamMode && assessment.xpEligible !== true) {
+    return {
+      xpEligible: false,
+      countsForProgression,
+      countsForReadiness,
+      xpReason: "exam_mode_decoupled_from_xp",
+    };
+  }
+
+  return {
+    xpEligible: true,
+    countsForProgression,
+    countsForReadiness,
+    xpReason: "eligible_first_attempt",
+  };
+}
+
 export async function saveAssessmentOutcome(
   params: {
     assessment: AssessmentRecord;
     attempts: QuestionAttemptRecord[];
     result: AssessmentResultRecord;
     mistakes: MistakeRecord[];
+    awardXp?: boolean;
   },
   targetDb: StudyArcDatabase = db
 ): Promise<{
   xpAwarded: number;
+  xpEligible: boolean;
+  xpReason: string;
   unlockRecorded?: PrerequisiteUnlockRecord;
 }> {
   let xpAwarded = 0;
+  let xpEligible = false;
+  let xpReason = "eligible_first_attempt";
   let unlockRecorded: PrerequisiteUnlockRecord | undefined;
 
   await targetDb.transaction(
@@ -560,12 +737,49 @@ export async function saveAssessmentOutcome(
     ],
     async () => {
       const completedAt = params.result.completedAt || new Date().toISOString();
+      const [existingResultForAssessment, existingXpTx] = await Promise.all([
+        targetDb.assessmentResults
+          .where("assessmentId")
+          .equals(params.assessment.id)
+          .first(),
+        targetDb.xpTransactions
+          .where("sourceKey")
+          .equals(`assess_xp:${params.assessment.id}`)
+          .first(),
+      ]);
+
+      const decision = resolveAssessmentEligibility(
+        {
+          ...params.assessment,
+          xpEligible:
+            params.awardXp === false ? false : params.assessment.xpEligible,
+        },
+        {
+          alreadyRewardedAssessment: Boolean(existingXpTx),
+          hasPriorSameResult: Boolean(existingResultForAssessment),
+        }
+      );
+      xpEligible = decision.xpEligible;
+      xpReason = decision.xpReason;
+
       await targetDb.assessments.put({
         ...params.assessment,
+        xpEligible: decision.xpEligible,
+        countsForProgression: decision.countsForProgression,
+        countsForReadiness: decision.countsForReadiness,
         status: "completed",
         completedAt,
       });
-      await targetDb.assessmentResults.put(params.result);
+      await targetDb.assessmentResults.put({
+        ...params.result,
+        xpEligible: decision.xpEligible,
+        countsForProgression: decision.countsForProgression,
+        countsForReadiness: decision.countsForReadiness,
+        attemptNumber: params.result.attemptNumber ?? params.assessment.attemptNumber,
+        retakeOfAssessmentId:
+          params.result.retakeOfAssessmentId ??
+          params.assessment.retakeOfAssessmentId,
+      });
       if (params.attempts.length > 0) {
         await targetDb.questionAttempts.bulkPut(params.attempts);
       }
@@ -573,23 +787,26 @@ export async function saveAssessmentOutcome(
         await targetDb.mistakes.bulkPut(params.mistakes);
       }
 
-      const practiceXp = Math.min(
-        80,
-        params.result.correctCount * REWARD_RULES.questionPracticeCorrectXp
-      );
-      if (practiceXp > 0) {
-        const res = await grantUniqueXpInTx(targetDb, {
-          sourceKey: `assess_xp:${params.assessment.id}`,
-          sourceType: "question_practice",
-          amount: practiceXp,
-          label: `Question Forge · ${params.assessment.title}`,
-          detail: `${params.result.correctCount}/${params.result.totalQuestions} correct (${params.result.scorePercent}%)`,
-          timestamp: completedAt,
-        });
-        xpAwarded += res.amount;
+      if (decision.xpEligible) {
+        const practiceXp = Math.min(
+          80,
+          params.result.correctCount * REWARD_RULES.questionPracticeCorrectXp
+        );
+        if (practiceXp > 0) {
+          const res = await grantUniqueXpInTx(targetDb, {
+            sourceKey: `assess_xp:${params.assessment.id}`,
+            sourceType: "question_practice",
+            amount: practiceXp,
+            label: `Question Forge · ${params.assessment.title}`,
+            detail: `${params.result.correctCount}/${params.result.totalQuestions} correct (${params.result.scorePercent}%)`,
+            timestamp: completedAt,
+          });
+          xpAwarded += res.amount;
+        }
       }
 
       if (
+        decision.countsForProgression &&
         params.assessment.mode === "diagnostic" &&
         params.result.passed &&
         params.assessment.targetChapterId &&
@@ -620,6 +837,7 @@ export async function saveAssessmentOutcome(
       }
 
       if (
+        decision.countsForProgression &&
         params.assessment.mode === "level_assessment" &&
         params.result.passed &&
         params.assessment.targetLevel
@@ -637,7 +855,7 @@ export async function saveAssessmentOutcome(
     }
   );
 
-  return { xpAwarded, unlockRecorded };
+  return { xpAwarded, xpEligible, xpReason, unlockRecorded };
 }
 
 export async function markMistakeCorrected(

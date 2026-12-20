@@ -107,6 +107,13 @@ export async function generatePracticeQuestions(
       sourceType: "ai_generated",
       sourceNote:
         "AI-Generated Practice Question (Not an official CBSE question or PYQ)",
+      pyqYearLabel: undefined,
+      pyqYear: undefined,
+      pyqSetLabel: undefined,
+      pyqPaperCode: undefined,
+      pyqPaperId: undefined,
+      verificationStatus: undefined,
+      verifiedAt: undefined,
       bookmarked: false,
       createdAt: now,
       updatedAt: now,

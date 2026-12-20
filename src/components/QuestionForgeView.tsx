@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Clock } from "lucide-react";
 import type { CentralAcademicSnapshot } from "../academic/academicEngine";
 import { getSubjectById } from "../data/curriculum";
@@ -10,7 +10,10 @@ import {
   gradeAssessmentSubmission,
 } from "../questions/assessmentEngine";
 import { generatePracticeQuestions } from "../questions/questionGenerator";
-import { selectOfflineQuestions } from "../questions/questionRepository";
+import {
+  filterQuestionsForForge,
+  selectOfflineQuestions,
+} from "../questions/questionRepository";
 import type {
   AcademicLevelNumber,
   AssessmentMode,
@@ -99,6 +102,43 @@ export const QuestionForgeView: React.FC<QuestionForgeViewProps> = ({
     useState<SubmissionOutcomeState | null>(null);
   const [showAddQuestion, setShowAddQuestion] = useState(false);
 
+  // Genuine per-question timing & retake lineage refs (zero typing re-renders)
+  const perQuestionSecondsRef = useRef<Record<string, number>>({});
+  const activeTimerRef = useRef<{ questionId: string; enteredAtMs: number } | null>(
+    null
+  );
+  const [sessionLineage, setSessionLineage] = useState<{
+    originalAssessmentId: string | null;
+    attemptNumber: number;
+  }>({ originalAssessmentId: null, attemptNumber: 1 });
+
+  const resetQuestionTiming = (firstQuestionId?: string) => {
+    perQuestionSecondsRef.current = {};
+    activeTimerRef.current = firstQuestionId
+      ? { questionId: firstQuestionId, enteredAtMs: Date.now() }
+      : null;
+  };
+
+  const flushActiveQuestionTime = (nextQuestionId?: string) => {
+    const now = Date.now();
+    const current = activeTimerRef.current;
+    if (current) {
+      const elapsedSec = Math.max(0, (now - current.enteredAtMs) / 1000);
+      perQuestionSecondsRef.current[current.questionId] =
+        (perQuestionSecondsRef.current[current.questionId] ?? 0) + elapsedSec;
+    }
+    if (nextQuestionId) {
+      activeTimerRef.current = { questionId: nextQuestionId, enteredAtMs: now };
+    } else {
+      activeTimerRef.current = null;
+    }
+  };
+
+  const handleQuestionInteract = (questionId: string) => {
+    if (activeTimerRef.current?.questionId === questionId) return;
+    flushActiveQuestionTime(questionId);
+  };
+
   // Sync launch context from Dashboard / Syllabus / Academic Level View
   useEffect(() => {
     if (!launchContext) return;
@@ -142,28 +182,17 @@ export const QuestionForgeView: React.FC<QuestionForgeViewProps> = ({
   }, [activeQuestions.length, submissionOutcome, secondsLeft]);
 
   const filteredBankQuestions = useMemo(() => {
-    return questions.filter((q) => {
-      if (subjectFilter !== "all" && q.subjectId !== subjectFilter) return false;
-      if (
-        (mode === "chapter_practice" || mode === "topic_practice") &&
-        activeChapter &&
-        q.chapterId !== activeChapter.id
-      ) {
-        // Still allow subject bank if user hasn't populated chapter yet
-      }
-      if (bookmarkedOnly && !q.bookmarked) return false;
-      if (difficultyFilter !== "Mixed" && q.difficulty !== difficultyFilter) {
-        return false;
-      }
-      if (categoryFilter !== "Mixed" && q.category !== categoryFilter) {
-        return false;
-      }
-      if (topicQuery.trim()) {
-        const hay =
-          `${q.topic} ${q.prompt} ${q.conceptTags.join(" ")}`.toLowerCase();
-        if (!hay.includes(topicQuery.trim().toLowerCase())) return false;
-      }
-      return true;
+    return filterQuestionsForForge({
+      questions,
+      subjectId: subjectFilter,
+      chapterId:
+        (mode === "chapter_practice" || mode === "topic_practice") && activeChapter
+          ? activeChapter.id
+          : undefined,
+      bookmarkedOnly,
+      difficulty: difficultyFilter,
+      category: categoryFilter,
+      topicQuery,
     });
   }, [
     questions,
@@ -276,6 +305,8 @@ export const QuestionForgeView: React.FC<QuestionForgeViewProps> = ({
       setActiveQuestions(chosenQuestions);
       setSessionNotice(notice);
       setStartedAtMs(Date.now());
+      resetQuestionTiming(chosenQuestions[0]?.id);
+      setSessionLineage({ originalAssessmentId: null, attemptNumber: 1 });
       setSecondsLeft(
         mode === "timed_practice" || mode === "level_assessment"
           ? Math.max(5, timedMinutes) * 60
@@ -300,6 +331,14 @@ export const QuestionForgeView: React.FC<QuestionForgeViewProps> = ({
           ? lvlRule?.levelAssessmentPassPercent ?? 65
           : 60;
 
+      flushActiveQuestionTime();
+      const measuredTimes: Record<string, number> = {};
+      for (const q of activeQuestions) {
+        if (typeof perQuestionSecondsRef.current[q.id] === "number") {
+          measuredTimes[q.id] = Math.round(perQuestionSecondsRef.current[q.id]);
+        }
+      }
+
       const assessment = buildAssessmentRecord({
         title:
           mode === "level_assessment"
@@ -320,6 +359,8 @@ export const QuestionForgeView: React.FC<QuestionForgeViewProps> = ({
             ? timedMinutes
             : undefined,
         passPercent,
+        attemptNumber: sessionLineage.attemptNumber,
+        retakeOfAssessmentId: sessionLineage.originalAssessmentId ?? undefined,
       });
 
       const elapsed = startedAtMs
@@ -330,6 +371,8 @@ export const QuestionForgeView: React.FC<QuestionForgeViewProps> = ({
         questions: activeQuestions,
         answers,
         durationSeconds: elapsed,
+        perQuestionTimes:
+          Object.keys(measuredTimes).length > 0 ? measuredTimes : undefined,
       });
 
       const saved = await saveAssessmentOutcome({
@@ -339,8 +382,20 @@ export const QuestionForgeView: React.FC<QuestionForgeViewProps> = ({
         mistakes: graded.mistakes,
       });
 
+      if (!sessionLineage.originalAssessmentId) {
+        setSessionLineage({
+          originalAssessmentId: assessment.id,
+          attemptNumber: 1,
+        });
+      }
+
       setSubmissionOutcome({
-        result: graded.result,
+        result: {
+          ...graded.result,
+          xpEligible: saved.xpEligible,
+          retakeOfAssessmentId: assessment.retakeOfAssessmentId,
+          attemptNumber: assessment.attemptNumber,
+        },
         attempts: graded.attempts,
         mistakes: graded.mistakes,
         xpAwarded: saved.xpAwarded,
@@ -475,9 +530,22 @@ export const QuestionForgeView: React.FC<QuestionForgeViewProps> = ({
                   activeQuestions={activeQuestions}
                   submissionOutcome={submissionOutcome}
                   onRetry={() => {
+                    const originalId =
+                      sessionLineage.originalAssessmentId ??
+                      submissionOutcome.result.assessmentId;
+                    setSessionLineage({
+                      originalAssessmentId: originalId,
+                      attemptNumber: sessionLineage.attemptNumber + 1,
+                    });
                     setSubmissionOutcome(null);
                     setAnswers({});
                     setStartedAtMs(Date.now());
+                    resetQuestionTiming(activeQuestions[0]?.id);
+                    setSecondsLeft(
+                      mode === "timed_practice" || mode === "level_assessment"
+                        ? Math.max(5, timedMinutes) * 60
+                        : null
+                    );
                   }}
                 />
               ) : (
@@ -487,6 +555,7 @@ export const QuestionForgeView: React.FC<QuestionForgeViewProps> = ({
                   answers={answers}
                   isSubmitting={isSubmitting}
                   onChangeAnswers={setAnswers}
+                  onQuestionInteract={handleQuestionInteract}
                   onSubmit={handleSubmitPractice}
                 />
               )}

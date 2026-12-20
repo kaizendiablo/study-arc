@@ -185,7 +185,7 @@ async function populateAll28StoresWithUserData(
     streakDays: 6,
     longestStreakDays: 12,
     lastStudyDate: "2026-12-18",
-    schemaVersion: 7,
+    schemaVersion: 8,
     activities: [
       {
         id: "act-1",
@@ -595,7 +595,74 @@ async function populateAll28StoresWithUserData(
   };
   await targetDb.weeklyAvailability.put(customWeekly);
 
-  // Sanity check that EVERY SINGLE one of the 28 stores has at least 1 record
+  // Dexie v8 foundation stores
+  await targetDb.examBlueprints.put({
+    id: "bp-reset-1",
+    kind: "weekly_test",
+    title: "Weekly Test Draft",
+    subjectId: "physics",
+    chapterIds: [activeChapterId],
+    totalMarks: 20,
+    durationMinutes: 30,
+    difficulty: "Medium",
+    questionCount: 5,
+    sourcePolicy: "mixed",
+    status: "scheduled",
+    scheduledDate: "2026-12-21",
+    userDefined: true,
+    createdAt: now,
+    updatedAt: now,
+  });
+  await targetDb.examDrafts.put({
+    assessmentId: "draft-reset-1",
+    answers: { "loc-phy-1": { selectedOptionIndex: 0 } },
+    remainingSeconds: 600,
+    updatedAt: now,
+  });
+  await targetDb.pyqPapers.put({
+    id: "pyq-paper-reset-1",
+    subjectId: "physics",
+    year: 2024,
+    academicYear: "2023-24",
+    paperSet: "Set-1",
+    title: "Physics 2024 Set-1",
+    sourceNote: "User-entered PYQ paper",
+    verificationStatus: "user_entered",
+    createdAt: now,
+    updatedAt: now,
+  });
+  await targetDb.examNotices.bulkPut([
+    {
+      id: "notice-official-1",
+      sourceId: "cbse_circulars_portal",
+      title: "Verified Notice",
+      url: "https://cbseacademic.nic.in/circulars.html",
+      summary: "Verified CBSE notice",
+      publishedDate: "2026-12-01",
+      relevance: "high",
+      affectedSubjects: ["physics"],
+      verificationStatus: "official_verified",
+      isRead: true,
+      dismissed: true,
+      fetchedAt: now,
+    },
+    {
+      id: "notice-unverified-1",
+      sourceId: "cbse_circulars_portal",
+      title: "Unverified Notice",
+      url: "https://cbseacademic.nic.in/unverified.html",
+      summary: "Should be removed on reset",
+      publishedDate: null,
+      relevance: "low",
+      affectedSubjects: [],
+      verificationStatus: "unverified_metadata",
+      isRead: false,
+      dismissed: false,
+      fetchedAt: now,
+    },
+  ]);
+
+  // Sanity check that EVERY SINGLE store in ALL_STUDY_ARC_STORE_NAMES has at least 1 record
   for (const storeName of ALL_STUDY_ARC_STORE_NAMES) {
     const count = await targetDb.table(storeName).count();
     expect(count, `Expected store ${storeName} to be populated before reset`).toBeGreaterThan(0);
@@ -636,7 +703,7 @@ describe("Complete Application Reset", () => {
     await destroyTestDb(testDb);
   });
 
-  it("clears all 17 user stores, resets progress/XP/streaks/preferences, and preserves verified official CBSE curriculum", async () => {
+  it("clears all user stores, resets progress/XP/streaks/preferences, and preserves verified official CBSE curriculum & notices", async () => {
     await populateAll28StoresWithUserData(testDb, { includeOfficialChapter: true });
 
     const res = await resetDatabaseToCleanPlaceholders(testDb, {
@@ -661,7 +728,14 @@ describe("Complete Application Reset", () => {
     expect(prog!.longestStreakDays).toBe(0);
     expect(prog!.lastStudyDate).toBeNull();
     expect(prog!.activities).toEqual([]);
-    expect(prog!.schemaVersion).toBe(7);
+    expect(prog!.schemaVersion).toBe(8);
+
+    // Official CBSE notices preserved with read/dismissed wiped; unverified removed
+    const notices = await testDb.examNotices.toArray();
+    expect(notices).toHaveLength(1);
+    expect(notices[0].id).toBe("notice-official-1");
+    expect(notices[0].isRead).toBe(false);
+    expect(notices[0].dismissed).toBe(false);
 
     // Official CBSE chapter preserved with wiped personal progress & notes; user/archived deleted
     const chapters = await testDb.chapters.toArray();

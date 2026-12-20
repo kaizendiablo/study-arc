@@ -395,25 +395,24 @@ export const STARTER_LOCAL_QUESTIONS: QuestionRecord[] = [
   },
 ];
 
-export function selectOfflineQuestions(params: {
-  storedQuestions: QuestionRecord[];
+export function filterQuestionsForForge(params: {
+  questions: QuestionRecord[];
   subjectId: SubjectId | "all";
   chapterId?: string;
+  bookmarkedOnly?: boolean;
   difficulty?: QuestionDifficulty | "Mixed";
   category?: QuestionCategory | "Mixed";
   topicQuery?: string;
-  count: number;
 }): QuestionRecord[] {
-  // Combine user-stored DB questions + starter local items (deduplicated by id)
-  const mergedMap = new Map<string, QuestionRecord>();
-  for (const q of params.storedQuestions) mergedMap.set(q.id, q);
-  for (const q of STARTER_LOCAL_QUESTIONS) {
-    if (!mergedMap.has(q.id)) mergedMap.set(q.id, q);
-  }
-  const pool = Array.from(mergedMap.values());
-
-  const matches = pool.filter((q) => {
+  const topicLower = params.topicQuery?.trim().toLowerCase() ?? "";
+  return params.questions.filter((q) => {
     if (params.subjectId !== "all" && q.subjectId !== params.subjectId) {
+      return false;
+    }
+    if (params.chapterId && q.chapterId !== params.chapterId) {
+      return false;
+    }
+    if (params.bookmarkedOnly && !q.bookmarked) {
       return false;
     }
     if (
@@ -430,12 +429,51 @@ export function selectOfflineQuestions(params: {
     ) {
       return false;
     }
-    if (params.topicQuery && params.topicQuery.trim()) {
-      const t = params.topicQuery.trim().toLowerCase();
+    if (topicLower) {
       const hay = `${q.topic} ${q.prompt} ${q.conceptTags.join(" ")}`.toLowerCase();
-      if (!hay.includes(t)) return false;
+      if (!hay.includes(topicLower)) return false;
     }
     return true;
+  });
+}
+
+export function selectOfflineQuestions(params: {
+  storedQuestions: QuestionRecord[];
+  subjectId: SubjectId | "all";
+  chapterId?: string;
+  difficulty?: QuestionDifficulty | "Mixed";
+  category?: QuestionCategory | "Mixed";
+  topicQuery?: string;
+  count: number;
+  strictChapterOnly?: boolean;
+}): QuestionRecord[] {
+  // Combine user-stored DB questions + starter local items (deduplicated by id)
+  const mergedMap = new Map<string, QuestionRecord>();
+  for (const q of params.storedQuestions) mergedMap.set(q.id, q);
+  for (const q of STARTER_LOCAL_QUESTIONS) {
+    if (!mergedMap.has(q.id)) mergedMap.set(q.id, q);
+  }
+  const pool = Array.from(mergedMap.values());
+
+  if (params.strictChapterOnly && params.chapterId) {
+    return filterQuestionsForForge({
+      questions: pool,
+      subjectId: params.subjectId,
+      chapterId: params.chapterId,
+      difficulty: params.difficulty,
+      category: params.category,
+      topicQuery: params.topicQuery,
+    })
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+      .slice(0, params.count);
+  }
+
+  const matches = filterQuestionsForForge({
+    questions: pool,
+    subjectId: params.subjectId,
+    difficulty: params.difficulty,
+    category: params.category,
+    topicQuery: params.topicQuery,
   });
 
   // Prioritize chapter-specific questions first, then subject matches

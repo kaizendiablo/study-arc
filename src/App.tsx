@@ -105,7 +105,7 @@ const EMPTY_PROGRESS: ProgressRecord = {
   streakDays: 0,
   longestStreakDays: 0,
   lastStudyDate: null,
-  schemaVersion: 7,
+  schemaVersion: 8,
   activities: [],
   updatedAt: "",
 };

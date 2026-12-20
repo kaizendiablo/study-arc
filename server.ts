@@ -371,7 +371,27 @@ async function startServer() {
         return;
       }
 
-      res.json({ questions: parsed.questions });
+      const sanitizedQuestions = parsed.questions.map((item) => {
+        if (!item || typeof item !== "object") return item;
+        const {
+          sourceType: _sourceType,
+          pyqYearLabel: _pyqYearLabel,
+          pyqYear: _pyqYear,
+          pyqSetLabel: _pyqSetLabel,
+          pyqPaperCode: _pyqPaperCode,
+          pyqPaperId: _pyqPaperId,
+          verificationStatus: _verificationStatus,
+          verifiedAt: _verifiedAt,
+          sourceUrl: _sourceUrl,
+          ...safeFields
+        } = item as Record<string, unknown>;
+        return {
+          ...safeFields,
+          sourceType: "ai_generated",
+        };
+      });
+
+      res.json({ questions: sanitizedQuestions });
     } catch (error) {
       const message =
         error instanceof Error ? error.message : "Unexpected AI Question Generator error.";

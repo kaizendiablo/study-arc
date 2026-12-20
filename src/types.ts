@@ -301,6 +301,13 @@ export interface StudentProfileRecord {
   updatedAt: string;
 }
 
+export type ExamEventType =
+  | "school_test"
+  | "weekly_test"
+  | "pre_board"
+  | "board_mock"
+  | "board_exam";
+
 export interface ExamEventRecord {
   id: string;
   title: string;
@@ -308,6 +315,12 @@ export interface ExamEventRecord {
   examDate: string; // YYYY-MM-DD
   targetChapterIds: string[];
   notes: string;
+  // Dexie v8 additive exam metadata
+  examType?: ExamEventType;
+  durationMinutes?: number;
+  totalMarks?: number;
+  linkedBlueprintId?: string;
+  linkedAssessmentId?: string;
   createdAt: string;
   updatedAt: string;
 }
@@ -356,6 +369,11 @@ export type QuestionDifficulty = "Easy" | "Medium" | "Hard" | "Board Level";
 
 export type QuestionSourceType = "ai_generated" | "verified_pyq" | "manual_local";
 
+export type QuestionVerificationStatus =
+  | "official_verified"
+  | "user_entered"
+  | "unverified";
+
 export interface QuestionRecord {
   id: string;
   subjectId: SubjectId;
@@ -375,6 +393,17 @@ export interface QuestionRecord {
   sourceType: QuestionSourceType;
   sourceNote: string;
   pyqYearLabel?: string;
+  // Dexie v8 additive PYQ provenance & structure fields
+  pyqPaperId?: string;
+  pyqYear?: number;
+  pyqSetLabel?: string;
+  pyqPaperCode?: string;
+  verificationStatus?: QuestionVerificationStatus;
+  sourceUrl?: string;
+  verifiedAt?: string;
+  academicYear?: string;
+  sectionTag?: string;
+  archived?: boolean;
   bookmarked: boolean;
   createdAt: string;
   updatedAt: string;
@@ -411,6 +440,7 @@ export interface QuestionAttemptRecord {
   maxMarks: number;
   evaluation: EvaluationResult;
   timeSpentSeconds: number;
+  timingSource?: "measured" | "estimated_uniform";
   attemptedAt: string;
 }
 
@@ -420,7 +450,10 @@ export type AssessmentMode =
   | "mixed_practice"
   | "timed_practice"
   | "diagnostic"
-  | "level_assessment";
+  | "level_assessment"
+  | "weekly_test"
+  | "board_mock"
+  | "pyq_paper";
 
 export interface AssessmentRecord {
   id: string;
@@ -435,8 +468,23 @@ export interface AssessmentRecord {
   timeLimitMinutes?: number;
   passPercent: number;
   status: "in_progress" | "completed";
+  // Dexie v8 additive assessment lineage & eligibility metadata
+  blueprintId?: string;
+  examEventId?: string;
+  userDefined?: boolean;
+  attemptNumber?: number;
+  retakeOfAssessmentId?: string;
+  xpEligible?: boolean;
+  countsForProgression?: boolean;
+  countsForReadiness?: boolean;
   createdAt: string;
   completedAt?: string | null;
+}
+
+export interface EvaluationModeBreakdown {
+  deterministic: number;
+  ai_assisted: number;
+  rubric_fallback: number;
 }
 
 export interface AssessmentResultRecord {
@@ -456,6 +504,13 @@ export interface AssessmentResultRecord {
   passed: boolean;
   weakTopics: string[];
   durationSeconds: number;
+  // Dexie v8 additive analytics & eligibility snapshot
+  attemptNumber?: number;
+  retakeOfAssessmentId?: string;
+  evaluationModeBreakdown?: EvaluationModeBreakdown;
+  xpEligible?: boolean;
+  countsForProgression?: boolean;
+  countsForReadiness?: boolean;
   completedAt: string;
 }
 
@@ -862,6 +917,99 @@ export interface TimeWindowMinutes {
   durationMinutes: number;
 }
 
+// ============================================================
+// PHASE 5 (SCHEMA v8 FOUNDATION) — MINIMAL EXAM & PYQ RECORDS
+// ============================================================
+
+export interface ExamBlueprintSection {
+  id: string;
+  label: string;
+  marksPerQuestion: number;
+  questionCount: number;
+  questionIds: string[];
+  internalChoicePairs?: Array<{ primaryQuestionId: string; alternateQuestionId: string }>;
+}
+
+export interface ExamBlueprintRecord {
+  id: string;
+  kind: "weekly_test" | "board_mock" | "pyq_paper" | "custom";
+  title: string;
+  subjectId: SubjectId | "all";
+  chapterIds: string[];
+  totalMarks: number;
+  durationMinutes: number;
+  difficulty: QuestionDifficulty | "Mixed";
+  questionCount: number;
+  sourcePolicy: "verified_pyq_only" | "mixed" | "generated_allowed";
+  sections?: ExamBlueprintSection[];
+  status: "draft" | "scheduled" | "completed" | "archived";
+  scheduledDate?: string | null;
+  userDefined: boolean;
+  notes?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ExamDraftAnswerEntry {
+  selectedOptionIndex?: number;
+  studentAnswer?: string;
+  mistakeCategory?: MistakeCategory;
+  timeSpentSeconds?: number;
+  flagged?: boolean;
+}
+
+export interface ExamDraftRecord {
+  assessmentId: string;
+  answers: Record<string, ExamDraftAnswerEntry>;
+  selectedChoiceMap?: Record<string, string>;
+  flaggedQuestionIds?: string[];
+  remainingSeconds?: number | null;
+  activeQuestionId?: string | null;
+  startedAtMs?: number | null;
+  updatedAt: string;
+}
+
+export interface PyqPaperRecord {
+  id: string;
+  subjectId: SubjectId;
+  year: number;
+  academicYear: string;
+  paperSet: string;
+  paperCode?: string;
+  title: string;
+  totalMarks?: number;
+  durationMinutes?: number;
+  sourceUrl?: string;
+  officialMarkingSchemeUrl?: string;
+  sourceNote: string;
+  verificationStatus: QuestionVerificationStatus;
+  verifiedAt?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type ExamNoticeRelevance = "high" | "medium" | "low" | "general";
+export type ExamNoticeVerificationStatus =
+  | "official_verified"
+  | "unverified_metadata"
+  | "fetch_failed";
+
+export interface ExamNoticeRecord {
+  id: string;
+  sourceId: string;
+  title: string;
+  url: string;
+  summary: string;
+  publishedDate: string | null;
+  relevance: ExamNoticeRelevance;
+  affectedSubjects: SubjectId[];
+  verificationStatus: ExamNoticeVerificationStatus;
+  sha256?: string;
+  isRead: boolean;
+  dismissed: boolean;
+  fetchedAt: string;
+}
+
 export interface StudyArcBackup {
   schema: "study-arc-backup";
   version: number;
@@ -900,5 +1048,10 @@ export interface StudyArcBackup {
     // P5 Amendment Availability stores (optional for v1–v6 compatibility)
     dailyAvailability?: DailyAvailabilityRecord[];
     weeklyAvailability?: WeeklyAvailabilityProfileRecord | null;
+    // Phase 5.0 Examination Intelligence foundation stores (optional for v1–v7 compatibility)
+    examBlueprints?: ExamBlueprintRecord[];
+    examDrafts?: ExamDraftRecord[];
+    pyqPapers?: PyqPaperRecord[];
+    examNotices?: ExamNoticeRecord[];
   };
 }

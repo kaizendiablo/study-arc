@@ -43,7 +43,13 @@ export const QuestionFeedback: React.FC<QuestionFeedbackProps> = ({
             {submissionOutcome.result.totalQuestions} correct
           </div>
           <span className="font-mono tabular-nums text-xs font-semibold text-amber-600 dark:text-amber-400">
-            +{submissionOutcome.xpAwarded} XP recorded
+            {submissionOutcome.xpAwarded === 0 &&
+            submissionOutcome.result.retakeOfAssessmentId
+              ? "0 XP (retake recorded independently)"
+              : submissionOutcome.xpAwarded === 0 &&
+                  submissionOutcome.result.xpEligible === false
+                ? "0 XP (assessment only)"
+                : `+${submissionOutcome.xpAwarded} XP recorded`}
           </span>
         </div>
         {submissionOutcome.result.weakTopics.length > 0 ? (

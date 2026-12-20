@@ -181,7 +181,7 @@ export function createEmptyProgressRecord(): ProgressRecord {
     streakDays: 0,
     longestStreakDays: 0,
     lastStudyDate: null,
-    schemaVersion: 7,
+    schemaVersion: 8,
     activities: [],
     updatedAt: new Date().toISOString(),
   };
